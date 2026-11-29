@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use tower::ServiceExt;
 
+mod nayumi;
+
 #[tokio::test]
 async fn native_mounted_routes_forward_all_aliases_and_queries() {
     for prefix in ["/v1/responses", "/responses"] {

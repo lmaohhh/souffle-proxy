@@ -204,6 +204,8 @@ struct Preset {
     pub souffle_pout: bool,
     /// Safe, per-preset metadata overrides applied after all request headers are assembled.
     extra_headers: HeaderOverrides,
+    /// Nayumi-compatible stripping/rotation, disabled unless opted in.
+    session_filter: session_filter::SessionFilterConfig,
 }
 
 impl Preset {
@@ -365,6 +367,7 @@ impl Preset {
             Some(value) => HeaderOverrides::parse(name, value)?,
             None => HeaderOverrides::default(),
         };
+        let session_filter = session_filter::SessionFilterConfig::parse(name, obj.get("session_filter"))?;
         let inject_raw = inject_to_raw(&inject)?;
         let models_raw = models_to_raw(&models)?;
         let prepend_raw = messages_to_raw_fragment(&prepend_messages)?;
@@ -394,6 +397,7 @@ impl Preset {
             http3,
             souffle_pout,
             extra_headers,
+            session_filter,
         })
     }
 }
@@ -579,6 +583,8 @@ struct Config {
     pub http3_enabled: bool,
     /// Safe, per-preset metadata overrides applied at the single late dispatch point.
     extra_headers: HeaderOverrides,
+    /// Per-preset optional identifier filtering/rotation.
+    session_filter: session_filter::SessionFilterConfig,
 }
 
 /// Timeout from an env var parsed as f64 seconds. Negative, non-finite, or
@@ -741,6 +747,7 @@ impl Config {
             souffle_pout,
             http3_enabled,
             extra_headers: preset.extra_headers.clone(),
+            session_filter: preset.session_filter,
         }
     }
 }
@@ -1764,6 +1771,7 @@ struct PresetRuntime {
     client: UpstreamClient,
     model_index: AtomicUsize,
     key_index: AtomicUsize,
+    session_filter: session_filter::SessionFilter,
 }
 
 struct AppState {
@@ -3495,8 +3503,22 @@ async fn dispatch_upstream(
     t_start: Instant,
     permit: OwnedSemaphorePermit,
     active_guard: ActiveRequestGuard,
-    options: responses::RequestOptions,
+    mut options: responses::RequestOptions,
 ) -> Response {
+    // Freeze correlation once per logical request before serialization and retry.
+    let session_plan = if preset.config.session_filter.enabled() {
+        let mut metadata = options.headers.clone();
+        preset.config.extra_headers.apply(&mut metadata);
+        match preset.session_filter.prepare(&mut payload.map, &metadata, options.query_mut()) {
+            Ok(plan) => Some(plan),
+            Err(message) => {
+                state.stats.error_count.fetch_add(1, Ordering::Relaxed);
+                return make_error_response(StatusCode::BAD_REQUEST, &message);
+            }
+        }
+    } else {
+        None
+    };
     let cot_active = preset.config.souffle_pout
         || preset.config.prepend_raw.is_some()
         || preset.config.append_raw.is_some();
@@ -3682,6 +3704,9 @@ async fn dispatch_upstream(
         // One late replacement point covers built-in, caller/native, framing and
         // compression headers for every operation and transport.
         preset.config.extra_headers.apply(req.headers_mut());
+        if let Some(plan) = &session_plan {
+            plan.apply_headers(req.headers_mut());
+        }
 
         let send_res = tokio::time::timeout(send_timeout, preset.client.send_stream(req)).await;
         // Native responses retain their own error envelopes, headers and retry
@@ -5318,6 +5343,7 @@ fn questionnaire() -> Preset {
         http3: None,
         souffle_pout: false,
         extra_headers: HeaderOverrides::default(),
+        session_filter: session_filter::SessionFilterConfig::default(),
     };
     if let Err(e) = write_preset_to_config(&preset) {
         eprintln!("[WARN] Could not write config.json: {e}");
@@ -5562,6 +5588,7 @@ async fn main() {
             )
         };
         slots.push(Arc::new(PresetRuntime {
+            session_filter: session_filter::SessionFilter::new(config.session_filter),
             config,
             client,
             model_index: AtomicUsize::new(0),
@@ -6538,14 +6565,16 @@ mod tests {
             degen_repeat,
             max_retry,
             HeaderOverrides::default(),
+            session_filter::SessionFilterConfig::default(),
         )
     }
 
-    fn make_test_app_state_with_headers(
+    pub(super) fn make_test_app_state_with_headers(
         upstream_base: &str,
         degen_repeat: bool,
         max_retry: usize,
         extra_headers: HeaderOverrides,
+        session_filter_config: session_filter::SessionFilterConfig,
     ) -> Arc<AppState> {
         let models = vec!["test-model".to_string()];
         let models_raw = models_to_raw(&models).unwrap();
@@ -6578,6 +6607,7 @@ mod tests {
             souffle_pout: false,
             http3_enabled: false,
             extra_headers,
+            session_filter: session_filter_config,
         });
         let client = UpstreamClient::H2(
             H2Client::new(
@@ -6590,6 +6620,7 @@ mod tests {
         );
         Arc::new(AppState {
             slots: vec![Arc::new(PresetRuntime {
+                session_filter: session_filter::SessionFilter::new(config.session_filter),
                 config,
                 client,
                 model_index: AtomicUsize::new(0),
@@ -7013,6 +7044,46 @@ mod tests {
     }
 
     #[test]
+    fn preset_session_filter_accepts_off_strip_and_rotation_modes() {
+        let cases = [
+            (json!({}), session_filter::SessionFilterConfig::Off),
+            (json!({"session_filter": false}), session_filter::SessionFilterConfig::Off),
+            (json!({"session_filter": true}), session_filter::SessionFilterConfig::Strip),
+            (json!({"session_filter": {"mode": "strip"}}), session_filter::SessionFilterConfig::Strip),
+            (json!({"session_filter": {"mode": "rotate"}}), session_filter::SessionFilterConfig::Rotate { rotate_every: 88 }),
+            (json!({"session_filter": {"mode": "rotate", "rotate_every": 7}}), session_filter::SessionFilterConfig::Rotate { rotate_every: 7 }),
+        ];
+        for (fields, expected) in cases {
+            let mut value = json!({"model":"m","upstream_bases":["https://x.invalid/v1"]});
+            for (key, field) in fields.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            let parsed = Preset::from_value("filter-schema", &value).unwrap();
+            assert_eq!(parsed.session_filter, expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn preset_session_filter_rejects_invalid_configuration() {
+        let bare = json!({"model":"m","upstream_bases":["https://x.invalid/v1"]});
+        for invalid in [
+            json!(null), json!(17), json!([]), json!("rotate"), json!({}),
+            json!({"mode":"unknown"}),
+            json!({"mode":"rotate","rotate_every":0}),
+            json!({"mode":"rotate","rotate_every":-1}),
+            json!({"mode":"rotate","rotate_every":1.5}),
+            json!({"mode":"strip","rotate_every":88}),
+            json!({"mode":"rotate","typo":true}),
+        ] {
+            let mut object = bare.clone();
+            object["session_filter"] = invalid;
+            let error = Preset::from_value("filter-test", &object).unwrap_err();
+            assert!(error.contains("filter-test"), "missing preset context: {error}");
+            assert!(error.contains("session_filter"), "missing field context: {error}");
+        }
+    }
+
+    #[test]
     fn preset_extra_headers_schema_is_strict_and_absent_is_empty() {
         let bare = json!({
             "model": "m",
@@ -7152,6 +7223,7 @@ mod tests {
                 }),
             )
             .unwrap(),
+            session_filter::SessionFilterConfig::default(),
         );
         {
             let state_mut = Arc::get_mut(&mut state).unwrap();
@@ -7204,6 +7276,7 @@ mod tests {
                 }),
             )
             .unwrap(),
+            session_filter::SessionFilterConfig::default(),
         );
         {
             let state_mut = Arc::get_mut(&mut state).unwrap();
@@ -9017,6 +9090,7 @@ mod tests {
         );
         let state_tmo = Arc::new(AppState {
             slots: vec![Arc::new(PresetRuntime {
+                session_filter: session_filter::SessionFilter::new(cfg.session_filter),
                 config: Arc::new(cfg),
                 client,
                 model_index: AtomicUsize::new(0),
@@ -9075,6 +9149,7 @@ mod tests {
         );
         let state = Arc::new(AppState {
             slots: vec![Arc::new(PresetRuntime {
+                session_filter: session_filter::SessionFilter::new(cfg.session_filter),
                 config: Arc::new(cfg),
                 client,
                 model_index: AtomicUsize::new(0),
@@ -9224,6 +9299,7 @@ mod tests {
         );
         let state_tmo = Arc::new(AppState {
             slots: vec![Arc::new(PresetRuntime {
+                session_filter: session_filter::SessionFilter::new(cfg.session_filter),
                 config: Arc::new(cfg),
                 client,
                 model_index: AtomicUsize::new(0),
@@ -9274,6 +9350,7 @@ mod tests {
         );
         let state = Arc::new(AppState {
             slots: vec![Arc::new(PresetRuntime {
+                session_filter: session_filter::SessionFilter::new(cfg.session_filter),
                 config: Arc::new(cfg),
                 client,
                 model_index: AtomicUsize::new(0),

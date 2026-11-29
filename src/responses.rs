@@ -116,6 +116,10 @@ impl RequestOptions {
         }
     }
 
+    pub(crate) fn query_mut(&mut self) -> &mut Option<String> {
+        &mut self.query
+    }
+
     pub(crate) fn uri(&self, target: &upstream::Target) -> Result<http::Uri, String> {
         let uri = self.operation.uri(target);
         let Some(query) = &self.query else {

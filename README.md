@@ -222,8 +222,8 @@ Per-preset in `config.json`:
   built-in headers and native Responses caller headers have been assembled. Matching is
   case-insensitive; an override replaces all existing values for that name, so it cannot
   create a duplicate identity header. This is suitable for metadata such as
-  `User-Agent`, `originator`, or custom routing headers. The SOL example uses:
-  `"User-Agent": "codex_cli_rs/0.87.0"` and `"originator": "codex_cli_rs"`.
+  `User-Agent` or custom routing headers. The SOL example uses
+  `"User-Agent": "codex_cli_rs/0.87.0"`; it does not add `originator`.
   Protected authentication, framing, content-negotiation, hop-by-hop, and proxy-owned
   no-cache/buffering names are rejected at startup: `host`, `authorization`,
   `proxy-authorization`, `proxy-authenticate`, `www-authenticate`, `x-api-key`, `api-key`,
@@ -234,6 +234,66 @@ Per-preset in `config.json`:
   headers, case-colliding names, non-object values, and non-string values fail startup with
   preset/field context. Configured values are not included in Debug output. Restart the
   proxy after changing `config.json`; it does not hot-reload configuration.
+
+### Session de-linking (Nayumi-compatible, opt-in)
+
+`session_filter` is **per preset and off when absent or `false`**. It is a native Rust
+request transform, not an extra Node proxy hop. No environment override enables it on
+unrelated presets. Choose one of these settings inside a preset:
+
+```json
+{"session_filter": true}
+```
+
+Standard **strip** mode follows the normalized blacklist from Nayumi.DEV's
+[XingChi-Session-Filter, pinned source](https://github.com/nayumiDEV/XingChi-Session-Filter/blob/e0670259fc9682ac69d506b447f7aad00f0346c9/server.js).
+It removes matching header/query/JSON metadata, including `prompt_cache_key`, session,
+thread and turn identifiers, `originator`, top-level `reasoning_effort` and `service_tier`.
+This is the upstream source's actual list, not the broader README examples: `model` and
+nested `reasoning.effort`/`reasoning.summary` remain. An explicit `{"mode":"strip"}`
+object is equivalent to `true`.
+
+```json
+{"session_filter": {"mode": "rotate", "rotate_every": 88}}
+```
+
+**Rotate** mode retains the same general stripping but replaces existing correlation
+carriers instead of deleting them: body `prompt_cache_key`, recognized session/request
+headers, and recognized session query identifiers. Capture happens before filtering;
+all existing carriers receive the same generated replacement. No unsupported carrier is
+added when absent. The body cache key is the preferred logical scope, then session
+headers, then query identifiers. Different scopes have separate counters.
+
+- Reservations 1–88 share replacement A; 89–176 share B; 177 starts C. The interval
+  defaults to 88 when omitted in rotate mode and must be a positive integer.
+- One reservation is taken per logical forwarded request, including native compact and
+  input-token operations. Retries reuse that reservation and the already-prepared body;
+  a failed/cancelled request may consume a reservation. Native Responses still never
+  automatically replays an ambiguous generation. This is not a count of successful replies
+  or an independent upstream-attempt budget.
+- State is in memory, bounded and idle-expiring. Restart/eviction starts fresh; no
+  identifiers, prompts, credentials or replacement IDs are written to logs or disk.
+  Unidentified requests never share a global fallback session.
+- Filtering runs after preset body injection and native stateless validation, and final
+  header filtering runs after `extra_headers`. A preset cannot accidentally re-add a
+  filtered identifier. Unsupported `previous_response_id` continuation is still rejected,
+  not silently erased before validation.
+- `input`, `messages`, `tools`, `functions`, `text` and `response_format` are opaque
+  subtrees: histories, tool arguments/results, schemas and encrypted reasoning keep their
+  original raw JSON bytes. Other untouched values and unrelated raw query encoding are
+  preserved. Forced model, authorization, User-Agent, stream semantics and Brotli policy
+  are unchanged. Top-level settings on the blacklist really are removed: opt in only on
+  presets intended for this behavior.
+
+Configuration errors (wrong types, unknown modes/keys, invalid intervals or an interval
+in strip mode) fail startup with preset/field context. Configuration changes require a
+restart. The supplied example remains disabled; enable a mode deliberately.
+
+This adapts Nayumi.DEV's published filtering behavior (upstream package declares MIT);
+rotation is a new request-counted implementation, not a port of the pinned source's broken
+counter/mapping path. Local tests can prove filtering, rotation and wire compatibility,
+**not** which metadata a particular provider uses for a session limit. Both modes exist so
+that provider behavior can be compared without a rebuild.
 
 ## Runtime Architecture & Memory Optimization
 
