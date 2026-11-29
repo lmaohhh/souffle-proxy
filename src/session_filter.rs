@@ -7,9 +7,11 @@
 //! Only the blacklist/normalization/protected-subtree behavior is adapted;
 //! upstream's rotation implementation is deliberately not used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use serde_json::{value::RawValue, Value};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -289,26 +291,255 @@ fn decode_query(raw: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+// Fixed deterministic priority, independent of HeaderMap iteration or alias
+// spelling. All aliases of a normalized name share a rank. Client request IDs
+// are the final header fallback, not a replacement for a session header.
+fn carrier_rank(normalized: &str) -> Option<u8> {
+    Some(match normalized {
+        "sessionid" => 0,
+        "codexsession" => 1,
+        "codexsessionid" => 2,
+        "xsessionid" => 3,
+        "xopencodesession" => 4,
+        "xcodexsessionid" => 5,
+        "xopenaisessionid" => 6,
+        "xsessionaffinity" => 7,
+        "xclientrequestid" => 8,
+        _ => return None,
+    })
+}
+
+// Retained state is per preset and memory-only: at most 4096 identities, each
+// at most 1024 UTF-8 bytes, idle-expiring after 30 minutes. A restart, idle
+// expiry or least-recently-used eviction starts a fresh block/ID. Unusable
+// identities never enter this map or share an anonymous/global scope.
+const MAX_SCOPES: usize = 4096;
+const MAX_SOURCE_ID_BYTES: usize = 1024;
+const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn usable_scope(scope: &str) -> bool {
+    scope.len() <= MAX_SOURCE_ID_BYTES && !scope.trim().is_empty()
+}
+
+fn body_scope(raw: &RawValue) -> Option<String> {
+    // Bound transient decoded-string allocation as well as retained state.
+    if raw.get().len() > MAX_SOURCE_ID_BYTES * 6 + 2 {
+        return None;
+    }
+    serde_json::from_str::<String>(raw.get())
+        .ok()
+        .filter(|scope| usable_scope(scope))
+}
+
+fn query_scope(raw: &str) -> Option<String> {
+    if raw.len() > MAX_SOURCE_ID_BYTES * 3 {
+        return None;
+    }
+    let decoded = decode_query(raw);
+    usable_scope(&decoded).then_some(decoded)
+}
+
+fn discover_scope(
+    map: &BTreeMap<String, Box<RawValue>>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> (bool, Option<String>) {
+    let mut has_carriers = false;
+    // Prefer the exact Hermes key, then deterministic BTreeMap alias order.
+    let mut scope = map.get("prompt_cache_key").and_then(|raw| body_scope(raw));
+    for (key, raw) in map {
+        if normalize(key) == "promptcachekey" {
+            has_carriers = true;
+            if scope.is_none() {
+                scope = body_scope(raw);
+            }
+        }
+    }
+    let mut header_scope: Option<(u8, &str)> = None;
+    for (name, value) in headers {
+        if let Some(rank) = carrier_rank(&normalize(name.as_str())) {
+            has_carriers = true;
+            if let Ok(value) = value.to_str() {
+                if usable_scope(value) && header_scope.is_none_or(|best| (rank, value) < best) {
+                    header_scope = Some((rank, value));
+                }
+            }
+        }
+    }
+    if scope.is_none() {
+        scope = header_scope.map(|(_, value)| value.to_string());
+    }
+    let mut from_query: Option<(u8, String)> = None;
+    if let Some(raw) = query {
+        for part in raw.split('&') {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            if let Some(rank) = carrier_rank(&normalize(&decode_query(name))) {
+                has_carriers = true;
+                if scope.is_none() {
+                    if let Some(value) = query_scope(value) {
+                        if from_query
+                            .as_ref()
+                            .is_none_or(|best| (rank, value.as_str()) < (best.0, best.1.as_str()))
+                        {
+                            from_query = Some((rank, value));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        has_carriers,
+        scope.or_else(|| from_query.map(|(_, value)| value)),
+    )
+}
+
+struct ScopeEntry {
+    replacement: String,
+    remaining: u64,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct RotationState {
+    scopes: HashMap<String, ScopeEntry>,
+}
+
+impl RotationState {
+    // Only bounded lookup/eviction and reservation run under the synchronous
+    // mutex. Traversal, decoding, RNG and request serialization stay outside.
+    fn reserve(&mut self, scope: &str, every: u64, now: Instant, fresh: String) -> String {
+        if let Some(entry) = self.scopes.get_mut(scope) {
+            if entry.remaining == 0 || now.saturating_duration_since(entry.last_seen) >= IDLE_TTL {
+                entry.replacement = fresh;
+                entry.remaining = every;
+            }
+            entry.remaining -= 1;
+            entry.last_seen = now;
+            return entry.replacement.clone();
+        }
+        if self.scopes.len() >= MAX_SCOPES {
+            self.scopes
+                .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < IDLE_TTL);
+            if self.scopes.len() >= MAX_SCOPES {
+                let oldest = self
+                    .scopes
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen)
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    self.scopes.remove(&oldest);
+                }
+            }
+        }
+        self.scopes.insert(
+            scope.to_string(),
+            ScopeEntry {
+                replacement: fresh.clone(),
+                remaining: every - 1,
+                last_seen: now,
+            },
+        );
+        fresh
+    }
+}
+
+fn fresh_id() -> String {
+    // Opaque, ASCII-safe 128-bit random correlation token, never logged. This
+    // is an unlinking identifier, not an authentication/security credential.
+    format!("{:032x}", fastrand::u128(..))
+}
+
+fn filter_query(query: &mut Option<String>, replacement: Option<&str>) {
+    if let Some(raw) = query {
+        let mut changed = false;
+        let mut kept = Vec::new();
+        for part in raw.split('&') {
+            let name = part.split_once('=').map_or(part, |(name, _)| name);
+            let normalized = normalize(&decode_query(name));
+            if let Some(id) = replacement.filter(|_| carrier_rank(&normalized).is_some()) {
+                kept.push(format!("{name}={id}"));
+                changed = true;
+            } else if blacklisted(&normalized) {
+                changed = true;
+            } else {
+                kept.push(part.to_string());
+            }
+        }
+        if changed {
+            *query = if kept.is_empty() {
+                None
+            } else {
+                Some(kept.join("&"))
+            };
+        }
+    }
+}
+
 pub struct SessionFilter {
     config: SessionFilterConfig,
+    // Off and strip allocate no rotation state.
+    rotation: Option<Mutex<RotationState>>,
 }
 
 impl SessionFilter {
     pub fn new(config: SessionFilterConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            rotation: matches!(config, SessionFilterConfig::Rotate { .. })
+                .then(|| Mutex::new(RotationState::default())),
+        }
     }
 
     pub fn prepare(
         &self,
         map: &mut BTreeMap<String, Box<RawValue>>,
-        _headers: &HeaderMap,
+        headers: &HeaderMap,
         query: &mut Option<String>,
     ) -> Result<PreparedSession, String> {
         if !self.config.enabled() {
-            return Ok(PreparedSession { enabled: false });
+            return Ok(PreparedSession {
+                enabled: false,
+                replacement: None,
+            });
         }
+        // Capture all correlation before touching any blacklisted metadata.
+        let replacement = if let SessionFilterConfig::Rotate { rotate_every } = self.config {
+            if rotate_every == 0 {
+                return Err("session_filter rotate_every must be positive".into());
+            }
+            let (has_carriers, scope) = discover_scope(map, headers, query.as_deref());
+            if has_carriers {
+                let fresh = fresh_id();
+                Some(if let Some(scope) = scope {
+                    let mut state = self
+                        .rotation
+                        .as_ref()
+                        .expect("rotate mode owns state")
+                        .lock()
+                        .map_err(|_| "session_filter rotation state unavailable".to_string())?;
+                    state.reserve(&scope, rotate_every, Instant::now(), fresh)
+                } else {
+                    fresh
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for key in map.keys().cloned().collect::<Vec<_>>() {
-            if blacklisted(&normalize(&key)) {
+            let normalized = normalize(&key);
+            if let Some(id) = replacement
+                .as_ref()
+                .filter(|_| normalized == "promptcachekey")
+            {
+                map.insert(
+                    key,
+                    serde_json::value::to_raw_value(id)
+                        .map_err(|_| "session_filter could not encode replacement".to_string())?,
+                );
+            } else if blacklisted(&normalized) {
                 map.remove(&key);
             } else if !protected(&key) {
                 if let Some(filtered) = filter_raw(&map[&key], 0)? {
@@ -316,42 +547,42 @@ impl SessionFilter {
                 }
             }
         }
-        if let Some(raw) = query {
-            let kept: Vec<_> = raw
-                .split('&')
-                .filter(|part| {
-                    let name = part.split_once('=').map_or(*part, |(name, _)| name);
-                    !blacklisted(&normalize(&decode_query(name)))
-                })
-                .collect();
-            if kept.len() != raw.split('&').count() {
-                *query = if kept.is_empty() {
-                    None
-                } else {
-                    Some(kept.join("&"))
-                };
-            }
-        }
-        Ok(PreparedSession { enabled: true })
+        filter_query(query, replacement.as_deref());
+        let replacement =
+            replacement.map(|id| HeaderValue::from_str(&id).expect("generated ASCII identifier"));
+        Ok(PreparedSession {
+            enabled: true,
+            replacement,
+        })
     }
 }
 
 /// Immutable dispatch plan: prepare once, then apply after extra_headers on
 /// every transport/status retry. Applying a plan never reserves another slot.
+/// It contains neither the original source identity nor any request payload.
 pub struct PreparedSession {
     enabled: bool,
+    replacement: Option<HeaderValue>,
 }
 
 impl PreparedSession {
     pub fn apply_headers(&self, headers: &mut HeaderMap) {
         if self.enabled {
-            let remove: Vec<_> = headers
+            let filtered: Vec<_> = headers
                 .keys()
                 .filter(|name| blacklisted(&normalize(name.as_str())))
                 .cloned()
                 .collect();
-            for name in remove {
-                headers.remove(name);
+            for name in filtered {
+                if let Some(id) = self
+                    .replacement
+                    .as_ref()
+                    .filter(|_| carrier_rank(&normalize(name.as_str())).is_some())
+                {
+                    headers.insert(name, id.clone());
+                } else {
+                    headers.remove(name);
+                }
             }
         }
     }
@@ -560,6 +791,372 @@ mod tests {
         );
         // Protected subtree matching is case-sensitive, unlike the blacklist.
         assert_eq!(map["Input"].get(), r#"{"ok":true}"#);
+    }
+
+    fn rotating(every: u64) -> SessionFilter {
+        SessionFilter::new(
+            SessionFilterConfig::parse(
+                "synthetic",
+                Some(&json!({"mode":"rotate","rotate_every":every})),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn rotate_body(filter: &SessionFilter, scope: &str) -> String {
+        let mut map = body(&json!({"prompt_cache_key":scope}).to_string());
+        filter
+            .prepare(&mut map, &HeaderMap::new(), &mut None)
+            .unwrap();
+        serde_json::from_str(
+            map.get("prompt_cache_key")
+                .expect("rotation must retain the existing carrier")
+                .get(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rotation_exact_88_89_176_177_boundaries() {
+        let filter = SessionFilter::new(
+            SessionFilterConfig::parse("synthetic", Some(&json!({"mode":"rotate"}))).unwrap(),
+        );
+        let ids: Vec<_> = (0..177)
+            .map(|_| rotate_body(&filter, "synthetic-scope"))
+            .collect();
+        assert!(ids[..88].iter().all(|id| id == &ids[0]));
+        assert!(ids[88..176].iter().all(|id| id == &ids[88]));
+        assert_ne!(ids[0], ids[88]);
+        assert_ne!(ids[88], ids[176]);
+        assert_ne!(ids[0], "synthetic-scope");
+    }
+
+    #[test]
+    fn interleaved_scopes_rotate_independently_and_are_per_preset() {
+        let filter = rotating(88);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..177 {
+            a.push(rotate_body(&filter, "scope-a"));
+            if i % 2 == 0 {
+                b.push(rotate_body(&filter, "scope-b"));
+            }
+        }
+        assert!(a[..88].iter().all(|id| id == &a[0]));
+        assert!(a[88..176].iter().all(|id| id == &a[88]));
+        assert_ne!(a[176], a[88]);
+        assert!(b[..88].iter().all(|id| id == &b[0]));
+        assert_ne!(b[88], b[0]);
+        assert_ne!(a[0], b[0]);
+        assert_ne!(rotate_body(&rotating(88), "scope-a"), a[0]);
+    }
+
+    #[test]
+    fn body_header_query_aliases_share_one_replacement_and_keep_raw_query_spelling() {
+        let filter = rotating(88);
+        let mut map = body(
+            r#"{"prompt_cache_key":"body-scope","Prompt.Cache.Key":"other-body","session_id":"strip","metadata":{"session_id":"strip","prompt_cache_key":"strip"},"input":[ {"session_id":"content"} ]}"#,
+        );
+        let original_input = map["input"].get().to_string();
+        let names = [
+            "session-id",
+            "session_id",
+            "codex-session",
+            "codex-session-id",
+            "x-session-id",
+            "x-opencode-session",
+            "x-codex-session-id",
+            "x-openai-session-id",
+            "x-session-affinity",
+            "x-client-request-id",
+        ];
+        let mut headers = HeaderMap::new();
+        for name in names {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_static("header-scope"),
+            );
+        }
+        headers.append(
+            "x-client-request-id",
+            HeaderValue::from_static("second-value"),
+        );
+        headers.insert("originator", HeaderValue::from_static("strip"));
+        headers.insert("prompt_cache_key", HeaderValue::from_static("strip"));
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer synthetic"),
+        );
+        let mut query = Some("keep=a%20b&%73ession_id=query-scope&CODex%2DSESSION=other&x-openai-session-id=other&x-client-request-id=other&session_id=duplicate&originator=strip&keep=a+b&&flag".into());
+        let prepared = filter.prepare(&mut map, &headers, &mut query).unwrap();
+        prepared.apply_headers(&mut headers);
+        let id: String = serde_json::from_str(
+            map.get("prompt_cache_key")
+                .expect("body carrier missing")
+                .get(),
+        )
+        .unwrap();
+        assert_ne!(id, "body-scope");
+        assert_eq!(
+            serde_json::from_str::<String>(map["Prompt.Cache.Key"].get()).unwrap(),
+            id
+        );
+        assert!(!map.contains_key("session_id"));
+        assert_eq!(map["metadata"].get(), "{}");
+        assert_eq!(map["input"].get(), original_input);
+        for name in names {
+            assert_eq!(headers.get_all(name).iter().count(), 1);
+            assert_eq!(headers[name], id);
+        }
+        assert_eq!(headers.len(), 11);
+        assert_eq!(headers["authorization"], "Bearer synthetic");
+        assert_eq!(query, Some(format!("keep=a%20b&%73ession_id={id}&CODex%2DSESSION={id}&x-openai-session-id={id}&x-client-request-id={id}&session_id={id}&keep=a+b&&flag")));
+    }
+
+    #[test]
+    fn correlation_prefers_body_then_deterministic_session_headers_then_query() {
+        let filter = rotating(88);
+        let first = rotate_body(&filter, "body-priority");
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", HeaderValue::from_static("header-priority"));
+        headers.insert(
+            "x-client-request-id",
+            HeaderValue::from_static("request-one"),
+        );
+        let mut map = body(r#"{"prompt_cache_key":"body-priority"}"#);
+        let plan = filter
+            .prepare(&mut map, &headers, &mut Some("session_id=query".into()))
+            .unwrap();
+        plan.apply_headers(&mut headers);
+        assert_eq!(headers["session-id"], first);
+
+        let mut selected = Vec::new();
+        for reverse in [false, true] {
+            let mut headers = HeaderMap::new();
+            let mut pairs = vec![
+                ("session-id", "header-priority"),
+                (
+                    "x-client-request-id",
+                    if reverse {
+                        "request-two"
+                    } else {
+                        "request-one"
+                    },
+                ),
+                (
+                    "x-session-affinity",
+                    if reverse {
+                        "affinity-two"
+                    } else {
+                        "affinity-one"
+                    },
+                ),
+            ];
+            if reverse {
+                pairs.reverse();
+            }
+            for (name, value) in pairs {
+                headers.insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                );
+            }
+            let plan = filter
+                .prepare(
+                    &mut BTreeMap::new(),
+                    &headers,
+                    &mut Some(format!("session_id=query-{reverse}")),
+                )
+                .unwrap();
+            plan.apply_headers(&mut headers);
+            selected.push(
+                headers
+                    .get("session-id")
+                    .expect("session header missing")
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_eq!(selected[0], selected[1]);
+        assert_ne!(selected[0], first);
+    }
+
+    #[test]
+    fn header_alias_duplicates_have_deterministic_identity_priority() {
+        let filter = rotating(88);
+        let mut ids = Vec::new();
+        for reverse in [false, true] {
+            let mut headers = HeaderMap::new();
+            let values = if reverse {
+                ["z-scope", "a-scope"]
+            } else {
+                ["a-scope", "z-scope"]
+            };
+            for value in values {
+                headers.append("session_id", HeaderValue::from_static(value));
+            }
+            headers.insert("session-id", HeaderValue::from_static("z-scope"));
+            let plan = filter
+                .prepare(&mut BTreeMap::new(), &headers, &mut None)
+                .unwrap();
+            plan.apply_headers(&mut headers);
+            ids.push(headers.get("session_id").expect("alias missing").clone());
+        }
+        assert_eq!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn decoded_query_identity_and_body_header_aliases_reuse_scope() {
+        let filter = rotating(88);
+        let mut headers = HeaderMap::new();
+        headers.insert("session_id", HeaderValue::from_static("scope /+"));
+        let plan = filter
+            .prepare(&mut BTreeMap::new(), &headers, &mut None)
+            .unwrap();
+        plan.apply_headers(&mut headers);
+        let id = headers
+            .get("session_id")
+            .expect("header missing")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut query = Some("%73ession%2Did=scope+%2F%2B&k=%2f&k=/".into());
+        filter
+            .prepare(&mut BTreeMap::new(), &HeaderMap::new(), &mut query)
+            .unwrap();
+        assert_eq!(query, Some(format!("%73ession%2Did={id}&k=%2f&k=/")));
+        assert_eq!(rotate_body(&filter, "scope /+"), id);
+    }
+
+    #[test]
+    fn reused_retry_plan_is_immutable_and_does_not_consume_reservations() {
+        let filter = rotating(88);
+        let mut map = body(r#"{"prompt_cache_key":"retry-scope"}"#);
+        let mut originals = HeaderMap::new();
+        originals.insert("session-id", HeaderValue::from_static("retry-scope"));
+        let prepared = filter.prepare(&mut map, &originals, &mut None).unwrap();
+        let id: String =
+            serde_json::from_str(map.get("prompt_cache_key").expect("carrier missing").get())
+                .unwrap();
+        for _ in 0..200 {
+            let mut retry_headers = originals.clone();
+            prepared.apply_headers(&mut retry_headers);
+            prepared.apply_headers(&mut retry_headers);
+            assert_eq!(retry_headers["session-id"], id);
+        }
+        for _ in 2..=88 {
+            assert_eq!(rotate_body(&filter, "retry-scope"), id);
+        }
+        assert_ne!(rotate_body(&filter, "retry-scope"), id);
+        // A late retry of the old logical request still uses its original plan.
+        prepared.apply_headers(&mut originals);
+        assert_eq!(originals["session-id"], id);
+    }
+
+    #[test]
+    fn empty_invalid_or_oversized_scope_uses_fresh_unlinked_carriers() {
+        let filter = rotating(88);
+        for scope in ["".to_string(), " \t ".to_string(), "s".repeat(1025)] {
+            let a = rotate_body(&filter, &scope);
+            let b = rotate_body(&filter, &scope);
+            assert_ne!(a, b);
+            assert_ne!(a, scope);
+        }
+        for value in ["null", "42", "{}", "[]"] {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let mut map = body(&format!(r#"{{"prompt_cache_key":{value}}}"#));
+                filter
+                    .prepare(&mut map, &HeaderMap::new(), &mut None)
+                    .unwrap();
+                ids.push(
+                    map.get("prompt_cache_key")
+                        .expect("carrier missing")
+                        .get()
+                        .to_string(),
+                );
+            }
+            assert_ne!(ids[0], ids[1]);
+        }
+    }
+
+    #[test]
+    fn no_carriers_introduces_nothing_and_only_request_header_can_scope() {
+        let filter = rotating(88);
+        let mut map = body(r#"{"session_id":"not-a-body-rotation-carrier","input":[]}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert("originator", HeaderValue::from_static("strip"));
+        let mut query = Some("thread_id=strip&keep=ok".into());
+        let prepared = filter.prepare(&mut map, &headers, &mut query).unwrap();
+        prepared.apply_headers(&mut headers);
+        assert_eq!(serde_json::to_string(&map).unwrap(), r#"{"input":[]}"#);
+        assert!(headers.is_empty());
+        assert_eq!(query.as_deref(), Some("keep=ok"));
+
+        headers.insert(
+            "x-client-request-id",
+            HeaderValue::from_static("request-only"),
+        );
+        let plan = filter
+            .prepare(&mut BTreeMap::new(), &headers, &mut None)
+            .unwrap();
+        plan.apply_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert_ne!(
+            headers
+                .get("x-client-request-id")
+                .expect("request carrier missing"),
+            "request-only"
+        );
+    }
+
+    #[test]
+    fn concurrent_scopes_reserve_atomic_88_request_blocks() {
+        use std::sync::{Arc, Barrier};
+        let filter = Arc::new(rotating(88));
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let filter = Arc::clone(&filter);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..44)
+                        .map(|_| {
+                            (
+                                rotate_body(&filter, "concurrent-a"),
+                                rotate_body(&filter, "concurrent-b"),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut a = BTreeMap::<String, usize>::new();
+        let mut b = BTreeMap::<String, usize>::new();
+        for thread in threads {
+            for (left, right) in thread.join().unwrap() {
+                *a.entry(left).or_default() += 1;
+                *b.entry(right).or_default() += 1;
+            }
+        }
+        assert_eq!(a.values().copied().collect::<Vec<_>>(), [88, 88, 88, 88]);
+        assert_eq!(b.values().copied().collect::<Vec<_>>(), [88, 88, 88, 88]);
+        assert!(a.keys().all(|key| !b.contains_key(key)));
+    }
+
+    #[test]
+    fn scope_retention_evicts_oldest_without_disturbing_recent_scope() {
+        let filter = rotating(88);
+        let old = rotate_body(&filter, "oldest");
+        let mut recent = String::new();
+        // The documented retention bound is 4096 scopes per preset.
+        for i in 0..4096 {
+            recent = rotate_body(&filter, &format!("retained-{i}"));
+        }
+        assert_eq!(rotate_body(&filter, "retained-4095"), recent);
+        assert_ne!(rotate_body(&filter, "oldest"), old);
     }
 
     #[test]
