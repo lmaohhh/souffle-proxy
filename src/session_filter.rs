@@ -313,9 +313,12 @@ fn carrier_rank(normalized: &str) -> Option<u8> {
 // at most 1024 UTF-8 bytes, idle-expiring after 30 minutes. A restart, idle
 // expiry or least-recently-used eviction starts a fresh block/ID. Unusable
 // identities never enter this map or share an anonymous/global scope.
+// Idle reclamation is lazy on scoped activity, with at most one periodic sweep
+// per minute (and an immediate sweep on capacity pressure); no timer/task runs.
 const MAX_SCOPES: usize = 4096;
 const MAX_SOURCE_ID_BYTES: usize = 1024;
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 fn usable_scope(scope: &str) -> bool {
     scope.len() <= MAX_SOURCE_ID_BYTES && !scope.trim().is_empty()
@@ -403,12 +406,21 @@ struct ScopeEntry {
 #[derive(Default)]
 struct RotationState {
     scopes: HashMap<String, ScopeEntry>,
+    last_sweep: Option<Instant>,
 }
 
 impl RotationState {
     // Only bounded lookup/eviction and reservation run under the synchronous
     // mutex. Traversal, decoding, RNG and request serialization stay outside.
     fn reserve(&mut self, scope: &str, every: u64, now: Instant, fresh: String) -> String {
+        if self
+            .last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= SWEEP_INTERVAL)
+        {
+            self.scopes
+                .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < IDLE_TTL);
+            self.last_sweep = Some(now);
+        }
         if let Some(entry) = self.scopes.get_mut(scope) {
             if entry.remaining == 0 || now.saturating_duration_since(entry.last_seen) >= IDLE_TTL {
                 entry.replacement = fresh;
@@ -1157,6 +1169,166 @@ mod tests {
         }
         assert_eq!(rotate_body(&filter, "retained-4095"), recent);
         assert_ne!(rotate_body(&filter, "oldest"), old);
+    }
+
+    #[test]
+    fn idle_scopes_expire_on_activity_before_capacity_is_reached() {
+        let mut state = RotationState::default();
+        let start = Instant::now();
+        assert_eq!(
+            state.reserve("idle", 88, start, "replacement-a".into()),
+            "replacement-a"
+        );
+        assert_eq!(
+            state.reserve(
+                "active",
+                88,
+                start + Duration::from_secs(900),
+                "replacement-b".into()
+            ),
+            "replacement-b"
+        );
+        assert_eq!(
+            state.reserve(
+                "active",
+                88,
+                start + Duration::from_secs(1800),
+                "unused".into()
+            ),
+            "replacement-b"
+        );
+        assert!(
+            !state.scopes.contains_key("idle"),
+            "expired identities must be reclaimed on activity even below capacity"
+        );
+        assert_eq!(
+            state.reserve(
+                "idle",
+                88,
+                start + Duration::from_secs(1801),
+                "replacement-c".into()
+            ),
+            "replacement-c"
+        );
+    }
+
+    #[test]
+    fn absent_and_unusable_scope_never_allocate_retained_entries() {
+        assert!(SessionFilter::new(SessionFilterConfig::default())
+            .rotation
+            .is_none());
+        assert!(strip().rotation.is_none());
+        let filter = rotating(88);
+        for _ in 0..100 {
+            filter
+                .prepare(&mut BTreeMap::new(), &HeaderMap::new(), &mut None)
+                .unwrap();
+            rotate_body(&filter, "");
+            rotate_body(&filter, &"s".repeat(1025));
+            let mut headers = HeaderMap::new();
+            headers.insert("session-id", HeaderValue::from_bytes(&[0xff]).unwrap());
+            let mut query = Some("session_id=&x-client-request-id".into());
+            let plan = filter
+                .prepare(&mut BTreeMap::new(), &headers, &mut query)
+                .unwrap();
+            plan.apply_headers(&mut headers);
+            assert_ne!(headers["session-id"].as_bytes(), &[0xff]);
+            let query = query.unwrap();
+            let id = headers["session-id"].to_str().unwrap();
+            assert_eq!(query, format!("session_id={id}&x-client-request-id={id}"));
+        }
+        assert!(filter
+            .rotation
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .scopes
+            .is_empty());
+    }
+
+    #[test]
+    fn maximum_length_scope_is_retained_but_no_longer_scope_is_retained() {
+        let filter = rotating(88);
+        let max = "s".repeat(1024);
+        assert_eq!(rotate_body(&filter, &max), rotate_body(&filter, &max));
+        let longer = "s".repeat(1025);
+        assert_ne!(rotate_body(&filter, &longer), rotate_body(&filter, &longer));
+        let multibyte = "é".repeat(512);
+        assert_eq!(
+            rotate_body(&filter, &multibyte),
+            rotate_body(&filter, &multibyte)
+        );
+        let too_many_bytes = "é".repeat(513);
+        assert_ne!(
+            rotate_body(&filter, &too_many_bytes),
+            rotate_body(&filter, &too_many_bytes)
+        );
+        let state = filter.rotation.as_ref().unwrap().lock().unwrap();
+        assert_eq!(state.scopes.len(), 2);
+        assert!(state.scopes.keys().all(|key| key.len() <= 1024));
+    }
+
+    #[test]
+    fn intervals_one_and_u64_max_have_no_off_by_one_or_overflow() {
+        let one = rotating(1);
+        assert_ne!(rotate_body(&one, "scope"), rotate_body(&one, "scope"));
+        let huge = rotating(u64::MAX);
+        let first = rotate_body(&huge, "scope");
+        for _ in 0..100 {
+            assert_eq!(rotate_body(&huge, "scope"), first);
+        }
+        let zero = SessionFilter::new(SessionFilterConfig::Rotate { rotate_every: 0 });
+        assert!(zero
+            .prepare(&mut BTreeMap::new(), &HeaderMap::new(), &mut None)
+            .is_err());
+    }
+
+    #[test]
+    fn metadata_nesting_is_bounded_without_inspecting_deep_protected_content() {
+        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "metadata".to_string(),
+            RawValue::from_string(deep.clone()).unwrap(),
+        );
+        assert!(strip()
+            .prepare(&mut metadata, &HeaderMap::new(), &mut None)
+            .is_err());
+        let mut protected = BTreeMap::new();
+        protected.insert(
+            "input".to_string(),
+            RawValue::from_string(deep.clone()).unwrap(),
+        );
+        strip()
+            .prepare(&mut protected, &HeaderMap::new(), &mut None)
+            .unwrap();
+        assert_eq!(protected["input"].get(), deep);
+    }
+
+    #[test]
+    fn query_aliases_without_values_rotate_without_adding_other_carriers() {
+        let filter = rotating(88);
+        let mut query = Some("flag&SESSION%5fID&keep=%2f&&session-id=&codex_session_id&x_session_affinity=&x_client_request_id".into());
+        let mut map = body(r#"{"input":[]}"#);
+        let mut headers = HeaderMap::new();
+        let plan = filter.prepare(&mut map, &headers, &mut query).unwrap();
+        plan.apply_headers(&mut headers);
+        assert!(headers.is_empty());
+        assert_eq!(
+            map.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["input"]
+        );
+        let query = query.unwrap();
+        let id = query
+            .split('&')
+            .nth(1)
+            .unwrap()
+            .split_once('=')
+            .expect("empty carrier must get an ID")
+            .1;
+        assert!(!id.is_empty());
+        assert_eq!(query, format!("flag&SESSION%5fID={id}&keep=%2f&&session-id={id}&codex_session_id={id}&x_session_affinity={id}&x_client_request_id={id}"));
     }
 
     #[test]
