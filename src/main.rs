@@ -42,6 +42,7 @@ use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod responses;
+mod session_filter;
 mod upstream;
 use upstream::{BodyStream, H2Client, H3Client, UpstreamClient, UpstreamError};
 
