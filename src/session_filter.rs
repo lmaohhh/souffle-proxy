@@ -293,7 +293,7 @@ fn decode_query(raw: &str) -> String {
 
 // Fixed deterministic priority, independent of HeaderMap iteration or alias
 // spelling. All aliases of a normalized name share a rank. Client request IDs
-// are the final header fallback, not a replacement for a session header.
+// are the final fallback, not a replacement for a session identity.
 fn carrier_rank(normalized: &str) -> Option<u8> {
     Some(match normalized {
         "sessionid" => 0,
@@ -369,31 +369,40 @@ fn discover_scope(
             }
         }
     }
-    if scope.is_none() {
-        scope = header_scope.map(|(_, value)| value.to_string());
-    }
     let mut from_query: Option<(u8, String)> = None;
     if let Some(raw) = query {
         for part in raw.split('&') {
             let (name, value) = part.split_once('=').unwrap_or((part, ""));
             if let Some(rank) = carrier_rank(&normalize(&decode_query(name))) {
                 has_carriers = true;
-                if scope.is_none() {
-                    if let Some(value) = query_scope(value) {
-                        if from_query
-                            .as_ref()
-                            .is_none_or(|best| (rank, value.as_str()) < (best.0, best.1.as_str()))
-                        {
-                            from_query = Some((rank, value));
-                        }
+                if let Some(value) = query_scope(value) {
+                    if from_query
+                        .as_ref()
+                        .is_none_or(|best| (rank, value.as_str()) < (best.0, best.1.as_str()))
+                    {
+                        from_query = Some((rank, value));
                     }
                 }
             }
         }
     }
+    let session_header_scope = header_scope
+        .as_ref()
+        .filter(|(rank, _)| *rank < 8)
+        .map(|(_, value)| (*value).to_string());
+    let session_query_scope = from_query
+        .as_ref()
+        .filter(|(rank, _)| *rank < 8)
+        .map(|(_, value)| value.clone());
+    let request_header_scope = header_scope.map(|(_, value)| value.to_string());
+    let request_query_scope = from_query.map(|(_, value)| value);
     (
         has_carriers,
-        scope.or_else(|| from_query.map(|(_, value)| value)),
+        scope
+            .or(session_header_scope)
+            .or(session_query_scope)
+            .or(request_header_scope)
+            .or(request_query_scope),
     )
 }
 
@@ -992,6 +1001,23 @@ mod tests {
         }
         assert_eq!(selected[0], selected[1]);
         assert_ne!(selected[0], first);
+    }
+
+    #[test]
+    fn stable_query_scope_wins_over_changing_request_id_fallback() {
+        let filter = rotating(2);
+        let mut ids = Vec::new();
+        for request_id in ["request-one", "request-two"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-client-request-id", HeaderValue::from_static(request_id));
+            let mut query = Some("session_id=stable-query".to_string());
+            let plan = filter
+                .prepare(&mut BTreeMap::new(), &headers, &mut query)
+                .unwrap();
+            plan.apply_headers(&mut headers);
+            ids.push(headers["x-client-request-id"].clone());
+        }
+        assert_eq!(ids[0], ids[1]);
     }
 
     #[test]
