@@ -1222,10 +1222,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_errors_preserve_envelope_status_headers_and_are_never_retried() {
+    async fn native_errors_preserve_final_envelope_and_obey_status_retry_budget() {
         for (status, code) in [
             (400, "invalid_encrypted_content"),
+            (404, "not_found"),
             (429, "rate_limit_exceeded"),
+            (500, "server_error"),
+            (524, "provider_timeout"),
         ] {
             let body = format!(
                 r#"{{"error":{{"message":"provider detail","type":"invalid_request_error","code":"{code}","param":"input[0].encrypted_content"}}}}"#
@@ -1240,7 +1243,9 @@ mod tests {
                 chunks: vec![Bytes::from(body.clone())],
             })
             .await;
-            let state = native_state(&format!("http://{addr}/v1"));
+            let mut state = native_state(&format!("http://{addr}/v1"));
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            Arc::get_mut(&mut slot.config).unwrap().max_retry = 2;
             let response = handle_chat_completions(
                 State(state.clone()),
                 request("/v1/responses", r#"{"input":"hello","stream":true}"#),
@@ -1255,10 +1260,19 @@ mod tests {
                     .unwrap(),
                 body
             );
-            assert_eq!(captured.lock().unwrap().len(), 1);
+            let records = captured.lock().unwrap();
+            let expected_attempts = if crate::is_retryable_native_upstream_status(status) { 2 } else { 1 };
+            assert_eq!(records.len(), expected_attempts, "native status {status}");
+            for record in records.iter() {
+                assert_eq!(record.path, records[0].path);
+                assert_eq!(record.body, records[0].body);
+                assert_eq!(record.headers[header::AUTHORIZATION], records[0].headers[header::AUTHORIZATION]);
+            }
             assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 0);
             assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
             assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 0);
+            assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(state.semaphore.available_permits(), 20);
         }
     }
 

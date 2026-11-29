@@ -584,10 +584,10 @@ class H2ServerProtocol(asyncio.Protocol):
             return
 
         scenario = payload.get("mock_scenario", "native_buffered")
-        if scenario in ("native_error_400", "native_error_429"):
-            status = int(scenario.rsplit("_", 1)[1])
+        if scenario in ("native_error_400", "native_error_429") or (scenario == "native_retry_429_500" and attempt < 3):
+            status = (429 if attempt == 1 else 500) if scenario == "native_retry_429_500" else int(scenario.rsplit("_", 1)[1])
             error = {"error": {"type": "native_fixture_error", "code": f"fixture_{status}",
-                               "message": "Synthetic native error must not be resubmitted"},
+                               "message": "Synthetic native status retry fixture"},
                      "mock_attempts": attempt}
             self.send_headers(stream_id, status, "application/json", extra_headers=headers + [("retry-after", "7")])
             await self.send_data_async(stream_id, json.dumps(error).encode("utf-8"), end_stream=True)

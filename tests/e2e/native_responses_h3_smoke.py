@@ -44,6 +44,7 @@ TOKENS = encoded({"object": "response.input_tokens", "input_tokens": 17})
 ERROR400 = encoded({"error": {"type": "invalid_request_error", "code": "invalid_encrypted_content",
                              "message": "synthetic H3 fixture"}})
 ERROR429 = encoded({"error": {"type": "rate_limit_error", "message": "synthetic H3 fixture"}})
+ERROR500 = encoded({"error": {"type": "server_error", "message": "synthetic H3 fixture"}})
 EVENTS = [
     {"type": "response.future_extension", "opaque": "🦀 OPAQUE\\A"},
     {"type": "response.output_item.added", "item": CALL},
@@ -64,9 +65,11 @@ async def run(binary, expected_hash, check_logs=False):
         assert digest == expected_hash.upper(), (digest, expected_hash)
     assert mock.HAS_AIOQUIC, "aioquic is required; no skip/fallback permitted"
     records, fixture_errors = [], []
+    retryable_attempts = 0
 
     class NativeH3(mock.H3ServerProtocol):
         async def _finish_request(self, stream_id):
+            nonlocal retryable_attempts
             try:
                 headers = {
                     key.decode().lower(): value.decode()
@@ -78,8 +81,14 @@ async def run(binary, expected_hash, check_logs=False):
                 status, content_type = 200, b"application/json"
                 if "error=400" in path:
                     status, response = 400, ERROR400
-                elif "error=429" in path:
-                    status, response = 429, ERROR429
+                elif "error=retryable" in path:
+                    retryable_attempts += 1
+                    if retryable_attempts == 1:
+                        status, response = 429, ERROR429
+                    elif retryable_attempts == 2:
+                        status, response = 500, ERROR500
+                    else:
+                        status, response = 200, BUFFERED
                 elif path.split("?")[0].endswith("/compact"):
                     response = COMPACT
                 elif path.split("?")[0].endswith("/input_tokens"):
@@ -117,6 +126,7 @@ async def run(binary, expected_hash, check_logs=False):
                       "upstream_bases": [f"https://127.0.0.1:{server.port}/custom/v1"],
                       "inject": {"reasoning": {"effort": "high"}, "temperature": 0.2},
                       "souffle_pout": True, "degen_repeat": True,
+                      "session_filter": {"mode": "rotate", "rotate_every": 88},
                       "prepend_messages": [{"role": "system", "content": "must not leak"}]}
             (sandbox_path / "config.json").write_text(json.dumps({"default": "fixture",
                 "presets": {"fixture": preset}}), encoding="utf-8")
@@ -126,16 +136,19 @@ async def run(binary, expected_hash, check_logs=False):
             environment.update(SOUFFLE_PROXY_HOST="127.0.0.1", SOUFFLE_PROXY_PORT=str(port),
                 SOUFFLE_HTTP3="1", SOUFFLE_BROTLI="0", SOUFFLE_INSECURE_TLS="1",
                 SOUFFLE_CONNECT_TIMEOUT="5", SOUFFLE_READ_TIMEOUT="5",
+                SOUFFLE_MAX_RETRY="3",
                 NATIVE_H3_SMOKE_KEY="local-synthetic-key")
             process = subprocess.Popen([str(executable), "--headless", "--preset", "fixture"],
-                cwd=directory, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd=directory, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace")
-            log_lines = []
-            def drain_logs():
-                for line in process.stdout:
-                    log_lines.append(line.rstrip())
-            reader = threading.Thread(target=drain_logs, daemon=True)
+            log_lines, stderr_lines = [], []
+            def drain_logs(pipe, destination):
+                for line in pipe:
+                    destination.append(line.rstrip())
+            reader = threading.Thread(target=drain_logs, args=(process.stdout, log_lines), daemon=True)
+            stderr_reader = threading.Thread(target=drain_logs, args=(process.stderr, stderr_lines), daemon=True)
             reader.start()
+            stderr_reader.start()
             try:
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",
                                              timeout=8, trust_env=False) as client:
@@ -149,16 +162,24 @@ async def run(binary, expected_hash, check_logs=False):
                             pass
                         assert time.monotonic() < deadline, "fixture proxy health timeout"
                         await asyncio.sleep(0.05)
+                    if check_logs:
+                        startup = "\n".join(stderr_lines)
+                        assert "souffle_pout: ON" in startup, startup
+                        assert "session_filter: rotate (every 88 requests)" in startup, startup
+                        assert "chat-only guards bypassed for native Responses" in startup, startup
+                        assert "Retry: 3 attempts" in "\n".join(log_lines), log_lines
                     for suffix, streaming, expected, status in [
                         ("?buffered=1", False, BUFFERED, 200),
                         ("?sse=1", True, SSE, 200),
                         ("/compact?fixture=1", False, COMPACT, 200),
                         ("/input_tokens?fixture=1", False, TOKENS, 200),
                         ("?error=400", True, ERROR400, 400),
-                        ("?error=429", True, ERROR429, 429),
+                        ("?error=retryable", False, BUFFERED, 200),
                     ]:
                         payload = '{"model":"deepseek-souffle","input":' + INPUT
                         payload += ',"stream":' + str(streaming).lower() + '}'
+                        if "error=retryable" in suffix:
+                            payload = payload[:-1] + ',"prompt_cache_key":"hermes-synthetic-scope"}'
                         response = await client.post("/v1/responses" + suffix,
                             content=payload.encode(), headers={"content-type": "application/json",
                             "user-agent": "native-h3-synthetic-smoke", "openai-project": "fixture-project"})
@@ -168,12 +189,22 @@ async def run(binary, expected_hash, check_logs=False):
                         assert response.headers["retry-after"] == "17"
                     stats = (await client.get("/stats")).json()
                     assert stats["total_requests"] == 6, stats
-                    assert stats["success_count"] == 4 and stats["error_count"] == 2, stats
+                    assert stats["success_count"] == 5 and stats["error_count"] == 1, stats
                     assert stats["active_requests"] == 0, stats
                     assert stats["ttft_samples"] == 1, stats
-                    assert stats["total_tokens"] == {"prompt": 24, "completion": 6,
-                                                      "reasoning": 4, "cached": 14}, stats
-                assert len(records) == 6, records
+                    assert stats["total_tokens"] == {
+                        "prompt": 3 * USAGE["input_tokens"],
+                        "completion": 3 * USAGE["output_tokens"],
+                        "reasoning": 3 * USAGE["output_tokens_details"]["reasoning_tokens"],
+                        "cached": 3 * USAGE["input_tokens_details"]["cached_tokens"],
+                    }, stats
+                assert len(records) == 8, records
+                retry_records = [record for record in records if "error=retryable" in record[0]]
+                assert len(retry_records) == 3, retry_records
+                retry_keys = [record[3]["prompt_cache_key"] for record in retry_records]
+                assert retry_keys[0] != "hermes-synthetic-scope", retry_keys
+                assert len(set(retry_keys)) == 1, retry_keys
+                assert all(record[2] == retry_records[0][2] for record in retry_records), retry_records
                 assert not fixture_errors, fixture_errors
                 for path, headers, raw_body, payload in records:
                     assert path.startswith("/custom/v1/responses"), path
@@ -195,17 +226,18 @@ async def run(binary, expected_hash, check_logs=False):
                     deadline = time.monotonic() + 2
                     while time.monotonic() < deadline:
                         completion_logs = [line for line in log_lines if "completion=3 (reasoning=2," in line]
-                        if len(completion_logs) == 2:
+                        if len(completion_logs) == 3:
                             break
                         await asyncio.sleep(0.02)
-                    assert len(completion_logs) == 2, log_lines
+                    assert len(completion_logs) == 3, log_lines
                     assert any("Responses DONE [OK]" in line for line in completion_logs), completion_logs
                     assert any("Responses non-stream complete [OK]" in line for line in completion_logs), completion_logs
                     assert all(float(re.search(r"([0-9.]+) t/s", line)[1]) > 0 for line in completion_logs)
                 print(json.dumps({"result": "PASS", "fixture": "synthetic-loopback-only",
                     "binary": str(binary), "sha256": digest, "native_h3_requests": len(records),
                     "checks": ["buffered-byte-identity", "tool-only-sse-byte-identity",
-                        "unknown-event-preserved", "compact", "input-tokens", "400-no-retry", "429-no-retry",
+                        "unknown-event-preserved", "compact", "input-tokens", "400-no-retry",
+                        "native-429-500-retry", "retry-stable-session-key", "startup-feature-flags",
                         "raw-input-preserved", "stateless-policy", "usage", "header-forwarding"],
                     "stats": stats, "completion_logs": completion_logs}, ensure_ascii=True))
             finally:
@@ -217,8 +249,10 @@ async def run(binary, expected_hash, check_logs=False):
                     process.kill()
                     await asyncio.to_thread(process.wait, timeout=3)
                 reader.join(timeout=3)
-                assert not reader.is_alive()
+                stderr_reader.join(timeout=3)
+                assert not reader.is_alive() and not stderr_reader.is_alive()
                 process.stdout.close()
+                process.stderr.close()
     finally:
         await server.stop()
         mock.H3ServerProtocol = original_protocol

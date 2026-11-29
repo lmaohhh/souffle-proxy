@@ -390,7 +390,7 @@ fn h3_state(addr: SocketAddr) -> Arc<AppState> {
 }
 
 #[tokio::test]
-async fn native_h3_buffered_sse_and_errors_preserve_wire_and_never_replay() {
+async fn native_h3_preserves_wire_and_obeys_status_retry_budget() {
     let sse = format!(
         "event: future.event\ndata: {{\"type\":\"future.event\",\"opaque\":\"\\u0041\"}}\n\n{}",
         completed()
@@ -406,7 +406,9 @@ async fn native_h3_buffered_sse_and_errors_preserve_wire_and_never_replay() {
             headers: vec![("content-type", content_type), ("x-request-id", "req-h3-fixture"), ("retry-after", "17")],
             chunks: wire.as_bytes().chunks(7).map(Bytes::copy_from_slice).collect(),
         }, None);
-        let state = h3_state(fixture.addr);
+        let mut state = h3_state(fixture.addr);
+        let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().max_retry = 2;
         let source = format!(r#"{{"input":[ {{"type":"reasoning","encrypted_content":"OPAQUE\\\u0041","summary":[]}}, {{"role":"user","content":"fixture"}} ],"stream":{streaming}}}"#);
         let original: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&source).unwrap();
         let response = build_router(state.clone()).oneshot(
@@ -417,7 +419,9 @@ async fn native_h3_buffered_sse_and_errors_preserve_wire_and_never_replay() {
         assert_eq!(response.headers()["retry-after"], "17");
         assert_eq!(axum::body::to_bytes(response.into_body(), 8192).await.unwrap(), wire);
         let records = fixture.captured.lock().unwrap();
-        assert_eq!(records.len(), 1, "native status {status} must not replay");
+        let expected_attempts = if crate::is_retryable_native_upstream_status(status) { 2 } else { 1 };
+        assert_eq!(records.len(), expected_attempts, "native status {status}");
+        assert!(records.iter().all(|record| record.body == records[0].body));
         assert_eq!(records[0].path, "/custom/v1/responses?fixture=h3");
         assert_eq!(records[0].headers[header::USER_AGENT], "Hermes-local-verification");
         assert_eq!(records[0].headers["openai-project"], "project-local-fixture");

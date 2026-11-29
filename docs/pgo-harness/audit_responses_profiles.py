@@ -81,8 +81,11 @@ def main():
     for phase in ("native_h2", "native_h3"):
         record = json.loads((RUN / f"training_{phase}.json").read_text(encoding="utf-8"))
         stats = record["stats"]
-        assert len(record["requests"]) == 217
-        assert stats["total_requests"] == 217 and stats["success_count"] == 209 and stats["error_count"] == 8
+        assert len(record["requests"]) == 221
+        assert stats["total_requests"] == 221 and stats["success_count"] == 213 and stats["error_count"] == 8
+        for request in record["requests"]:
+            expected_attempts = 3 if request["scenario"] in {"native_error_429", "native_retry_429_500"} else 1
+            assert request["attempts"] == expected_attempts, request
         assert stats["active_requests"] == 0 and stats["ttft_samples"] == 12
         training[phase] = stats
     report = {"result": "PASS", "merged_records": len(merged), "exact_counter_sums": True,

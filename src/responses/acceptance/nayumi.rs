@@ -296,10 +296,47 @@ async fn nayumi_rotation_covers_auxiliary_operations_without_adding_generation_f
 }
 
 #[tokio::test]
-async fn nayumi_enabled_keeps_native_sse_bytes_and_does_not_replay_429() {
+async fn nayumi_native_status_retries_reuse_one_reservation_on_h2_and_h3() {
+    for http3 in [false, true] {
+        let (mut state, captured, _fixture) = native_fixture(http3, Reply {
+            status: 429,
+            headers: vec![("content-type", "application/json")],
+            chunks: vec![Bytes::from_static(br#"{"error":{"message":"synthetic rate limit"}}"#)],
+        }).await;
+        configure_filter(&mut state, json!({"mode":"rotate","rotate_every":1}));
+        let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().max_retry = 2;
+        for _ in 0..2 {
+            let response = build_router(state.clone()).oneshot(request(
+                "/v1/responses?session_id=synthetic-scope",
+                r#"{"input":"synthetic fixture","prompt_cache_key":"synthetic-scope"}"#,
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        }
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].body, records[1].body);
+        assert_eq!(records[2].body, records[3].body);
+        assert_eq!(records[0].path, records[1].path);
+        assert_eq!(records[2].path, records[3].path);
+        let keys: Vec<String> = records.iter().map(|record| {
+            let payload: Value = serde_json::from_slice(&record.body).unwrap();
+            payload["prompt_cache_key"].as_str().unwrap().to_owned()
+        }).collect();
+        assert_ne!(keys[0], "synthetic-scope");
+        assert_ne!(keys[0], keys[2]);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 2);
+        assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.semaphore.available_permits(), 20);
+    }
+}
+
+#[tokio::test]
+async fn nayumi_enabled_keeps_native_sse_bytes_and_does_not_replay_404() {
     for (status, streaming, content_type, wire) in [
         (200, true, "text/event-stream", format!("event: future.event\ndata: {{\"type\":\"future.event\",\"status\":\"opaque\"}}\n\n{}", completed())),
-        (429, false, "application/json", r#"{"error":{"code":"rate_limit_exceeded","message":"synthetic"}}"#.to_owned()),
+        (404, false, "application/json", r#"{"error":{"code":"not_found","message":"synthetic"}}"#.to_owned()),
     ] {
         let (mut state, captured, _fixture) = native_fixture(true, Reply {
             status,

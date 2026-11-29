@@ -26,6 +26,16 @@ pub enum SessionFilterConfig {
 }
 
 impl SessionFilterConfig {
+    pub fn startup_label(self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::Strip => "strip".to_string(),
+            Self::Rotate { rotate_every } => {
+                format!("rotate (every {rotate_every} requests)")
+            }
+        }
+    }
+
     pub fn parse(preset_name: &str, value: Option<&Value>) -> Result<Self, String> {
         let invalid = || {
             format!("preset '{preset_name}' field 'session_filter' must be false, true, or a strict strip/rotate object (rotate_every must be a positive u64 in rotate mode)")

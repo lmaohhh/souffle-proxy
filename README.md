@@ -100,9 +100,13 @@ does not resolve stored IDs. Non-null `previous_response_id`/`conversation`,
 clear errors. CoT folding, message prepend/append and repetition detection are
 always bypassed on the native path, even when enabled for chat.
 
-Native errors retain upstream status, body and relevant headers. Native requests
-are not automatically resubmitted after an ambiguous transport failure; the
-client owns retry decisions. Legitimate incoming client identity headers are
+Native errors retain upstream status, body and relevant headers. Explicit HTTP
+429, 500–504, 522, 524 and 529 responses use the same `SOUFFLE_MAX_RETRY` attempt
+budget and backoff as chat. Retries keep the same model, key, body and reserved
+session identity. Native 400s remain terminal even in a `retry-400` build.
+Ambiguous transport failures, timeouts and failures after forwarding a successful
+response are never automatically resubmitted; the client owns those retry decisions.
+Legitimate incoming client identity headers are
 preserved, while upstream authorization comes from the selected preset. SSE
 events are forwarded unchanged; typed terminal events and native usage populate
 `/stats`, and EOF before a terminal event breaks the downstream transfer.
@@ -185,6 +189,11 @@ Tunable via environment variables:
 - `SOUFFLE_BROTLI_LEVEL` (default: `9`; 0..=10. Bodies ≥256KB escalate automatically to q10).
 - `SOUFFLE_BROTLI_MIN` (default: `1024` bytes; bodies smaller than this skip compression).
 - `SOUFFLE_LOG_LEVEL` (default: quiet — verbose log lines suppressed; `verbose` restores them).
+
+Startup stderr prints each preset's `souffle_pout`, `degen_repeat` and
+`session_filter` settings (`off`, `strip`, or `rotate (every N requests)`).
+Native Responses explicitly labels chat-only guards as bypassed, even when their
+configuration flags are on. Request logs remain stdout/stderr only; no file sink.
 
 Per-preset in `config.json`:
 - `api_mode`: `"chat_completions"` (default) or `"responses"`. The latter requires

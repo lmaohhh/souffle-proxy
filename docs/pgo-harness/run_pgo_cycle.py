@@ -70,8 +70,8 @@ PRESET_PHASES = [
     ("mock-h3", "h3", "HTTP/3 Quinn: streaming, Brotli upload, 1MB UDP socket buffers, degen sniff, C=20 burst"),
     ("mock-h3-pout", "h3_pout", "HTTP/3 + In-Content CoT folding (souffle_pout: true)"),
     ("mock+mock-multi", "dual", "Dual-slot routing: deepseek-souffle -> slot 1, deepseek-sol -> slot 2"),
-    ("mock+mock-native-h2", "native_h2", "Responses H2 TLS in slot 2: wrong/omitted models, raw input, fragmented SSE, auxiliary operations, no replay"),
-    ("mock-native-h3+mock-h3", "native_h3", "Responses H3 in slot 1: wrong/omitted models, raw input, fragmented SSE, auxiliary operations, no replay"),
+    ("mock+mock-native-h2", "native_h2", "Responses H2 TLS in slot 2: raw input, SSE, auxiliary operations, HTTP retries and terminal 400"),
+    ("mock-native-h3+mock-h3", "native_h3", "Responses H3 in slot 1: raw input, SSE, auxiliary operations, HTTP retries and terminal 400"),
 ]
 
 # Cap proxy-side retries during the training run. Production default is 15

@@ -767,19 +767,30 @@ fn log_verbose() -> bool {
     })
 }
 
-/// Upstream statuses worth retrying. `retry-400` is a build-time opt-in for relays
-/// that answer 400 on transient conditions; the default build treats 400 as final.
-fn is_retryable_upstream_status(status: u16) -> bool {
-    let base = status == 429
+/// Explicit native HTTP failures that may be retried before any downstream body
+/// is forwarded. Invalid native requests (400) stay terminal in every build.
+fn is_retryable_native_upstream_status(status: u16) -> bool {
+    status == 429
         || (500..=504).contains(&status)
         || status == 522
         || status == 524
-        || status == 529;
-    if cfg!(feature = "retry-400") {
-        base || status == 400
-    } else {
-        base
-    }
+        || status == 529
+}
+
+/// Chat's optional retry-400 policy must not spill into native Responses.
+fn is_retryable_upstream_status(status: u16) -> bool {
+    is_retryable_native_upstream_status(status)
+        || (cfg!(feature = "retry-400") && status == 400)
+}
+
+#[cfg(test)]
+#[test]
+fn native_retryable_statuses_exclude_retry_400_feature() {
+    assert!(is_retryable_native_upstream_status(429));
+    assert!(is_retryable_native_upstream_status(500));
+    assert!(is_retryable_native_upstream_status(504));
+    assert!(!is_retryable_native_upstream_status(400));
+    assert!(!is_retryable_native_upstream_status(404));
 }
 
 fn retry_delay(attempt: usize) -> Duration {
@@ -845,6 +856,26 @@ fn write_log_line(body: &str) {
         dt.second()
     );
     let _ = out.flush();
+}
+
+/// Startup-only diagnostics go to stderr without blocking request workers or
+/// adding a file sink. Native mode reports configured chat-only flags honestly.
+fn log_startup_features(config: &Config) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "[Souffle-Proxy] Features (preset '{}', api_mode: {}): souffle_pout: {} | degen_repeat: {} | session_filter: {}{}",
+        config.preset_name,
+        config.api_mode.as_str(),
+        if config.souffle_pout { "ON" } else { "OFF" },
+        if config.degen_repeat { "ON" } else { "OFF" },
+        config.session_filter.startup_label(),
+        if config.api_mode == responses::ApiMode::Responses {
+            " | chat-only guards bypassed for native Responses"
+        } else {
+            ""
+        }
+    );
 }
 
 fn log(msg: &str, req_id: Option<&str>) {
@@ -3548,17 +3579,14 @@ async fn dispatch_upstream(
     const MAX_FREE_RETRIES: u32 = 8;
     let mut free_retries: u32 = 0;
 
-    // A native Responses request may execute hosted tools before a transport
-    // failure. Never silently resubmit an ambiguously accepted generation.
-    let max_retry = if options.operation.native() {
-        1
-    } else {
-        preset.config.max_retry
-    };
+    // Native Responses only retries explicit retryable HTTP statuses. A transport
+    // failure after dispatch is ambiguous: the generation or hosted tools may
+    // already have run, so those failures remain non-retryable on this path.
+    let max_retry = preset.config.max_retry;
 
     while attempt < max_retry {
         let t_dispatch = Instant::now();
-        if attempt > 0 && preset.config.models.len() > 1 {
+        if attempt > 0 && !options.operation.native() && preset.config.models.len() > 1 {
             let next_idx =
                 preset.model_index.fetch_add(1, Ordering::Relaxed) % preset.config.models.len();
             let next_model = &preset.config.models[next_idx];
@@ -3712,11 +3740,43 @@ async fn dispatch_upstream(
         // Native responses retain their own error envelopes, headers and retry
         // semantics. Nothing below this branch may inspect or replay them as chat.
         if options.operation.native() {
-            return match send_res {
+            match send_res {
                 Ok(Ok(response)) => {
+                    let status = response.status.as_u16();
+                    if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
+                        let err_preview = match tokio::time::timeout(
+                            ERROR_BODY_TIMEOUT,
+                            response.body.read_full_limited(ERROR_BODY_CAP),
+                        )
+                        .await
+                        {
+                            Ok(Ok(body)) => String::from_utf8_lossy(&body)
+                                .chars()
+                                .take(200)
+                                .collect::<String>(),
+                            _ => String::from("<unable to read body>"),
+                        };
+                        log(
+                            &format!("Native Responses upstream HTTP {}: {}", status, err_preview),
+                            Some(&req_id),
+                        );
+                        let delay = retry_delay(attempt);
+                        log(
+                            &format!(
+                                "Auto-retry native Responses attempt {}/{} in {:.1}s...",
+                                attempt + 2,
+                                max_retry,
+                                delay.as_secs_f64()
+                            ),
+                            Some(&req_id),
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
                     let header_latency = t_dispatch.elapsed().as_secs_f64();
                     let token_timing = Arc::new(FirstTokenTiming::new(t_start));
-                    responses::forward(
+                    return responses::forward(
                         response.status,
                         response.headers,
                         response.body,
@@ -3731,7 +3791,7 @@ async fn dispatch_upstream(
                         permit,
                         active_guard,
                     )
-                    .await
+                    .await;
                 }
                 Ok(Err(error)) => {
                     if let Some(conn_id) = error.conn_id {
@@ -3744,19 +3804,19 @@ async fn dispatch_upstream(
                         }
                     }
                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                    make_error_response(
+                    return make_error_response(
                         StatusCode::BAD_GATEWAY,
                         &format!("Responses upstream transport failed: {}", error.error),
-                    )
+                    );
                 }
                 Err(_) => {
                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                    make_error_response(
+                    return make_error_response(
                         StatusCode::GATEWAY_TIMEOUT,
                         "Responses upstream request timed out",
-                    )
+                    );
                 }
-            };
+            }
         }
         match send_res {
             Ok(Ok(upstream_resp)) => {
@@ -5692,7 +5752,7 @@ async fn main() {
     if slot_configs.len() > 1 {
         for (slot_idx, cfg) in slot_configs.iter().enumerate() {
             log(&format!(
-                "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {}",
+                "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {} | souffle_pout: {} | session_filter: {}",
                 slot_idx + 1,
                 if slot_idx == 0 { "deepseek-souffle" } else { "deepseek-sol" },
                 cfg.preset_name,
@@ -5705,8 +5765,11 @@ async fn main() {
                 cfg.inject.keys().collect::<Vec<_>>(),
                 cfg.prepend_messages.len(),
                 cfg.append_messages.len(),
-                cfg.degen_repeat
+                cfg.degen_repeat,
+                if cfg.souffle_pout { "ON" } else { "OFF" },
+                cfg.session_filter.startup_label()
             ), None);
+            log_startup_features(cfg);
             log_upstreams(&format!("Slot {} upstream", slot_idx + 1), &cfg.upstream_bases);
             {
                 let n = cfg.api_keys.len();
@@ -5747,7 +5810,7 @@ async fn main() {
             None,
         );
     } else {
-        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {}",
+        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {} | souffle_pout: {} | session_filter: {}",
             cfg0.preset_name,
             cfg0.api_mode.as_str(),
             if cfg0.models.len() > 1 {
@@ -5758,7 +5821,10 @@ async fn main() {
             cfg0.inject.keys().collect::<Vec<_>>(),
             cfg0.prepend_messages.len(),
             cfg0.append_messages.len(),
-            cfg0.degen_repeat), None);
+            cfg0.degen_repeat,
+            if cfg0.souffle_pout { "ON" } else { "OFF" },
+            cfg0.session_filter.startup_label()), None);
+        log_startup_features(cfg0);
         if cfg0.http3_enabled {
             log("Transport: HTTP/3 (QUIC / RFC 9114, 15s keepalive)", None);
         } else {

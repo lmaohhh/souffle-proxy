@@ -53,6 +53,7 @@ NATIVE_PLAN = [
     ("native_input_tokens", False, "short", 2, 2),
     ("native_error_400", True, "short", 2, 2),
     ("native_error_429", False, "short", 2, 2),
+    ("native_retry_429_500", False, "short", 2, 2),
 ]
 
 
@@ -117,7 +118,8 @@ async def execute_native_task(client, task_id, scenario, is_stream, prompt_tier,
         header_seconds = time.perf_counter() - t0
         expected_status = int(scenario.rsplit("_", 1)[1]) if scenario.startswith("native_error_") else 200
         assert response.status_code == expected_status, (scenario, response.status_code, await response.aread())
-        assert response.headers.get("x-mock-attempts") == "1", "native request was resubmitted"
+        expected_attempts = 3 if scenario in {"native_error_429", "native_retry_429_500"} else 1
+        assert response.headers.get("x-mock-attempts") == str(expected_attempts), (scenario, response.headers)
         assert response.headers.get("x-request-id") == f"pgo-{RUNNER_PHASE}-{task_id}"
         chunks = 0
         collected = bytearray()
@@ -127,7 +129,7 @@ async def execute_native_task(client, task_id, scenario, is_stream, prompt_tier,
         if expected_status != 200:
             error = json.loads(collected)
             assert error["error"]["code"] == f"fixture_{expected_status}"
-            assert error["mock_attempts"] == 1 and response.headers.get("retry-after") == "7"
+            assert error["mock_attempts"] == expected_attempts and response.headers.get("retry-after") == "7"
         elif is_stream:
             events = [json.loads(line[6:]) for line in bytes(collected).splitlines() if line.startswith(b"data: ")]
             kinds = [event["type"] for event in events]
@@ -147,7 +149,7 @@ async def execute_native_task(client, task_id, scenario, is_stream, prompt_tier,
                 assert result["status"] == "completed" and result["output"][1]["type"] == "function_call"
                 assert result["output"][0]["encrypted_content"] == "SYNTHETIC_PGO_OUTPUT_OPAQUE"
     elapsed = time.perf_counter() - t0
-    return {"task_id": task_id, "scenario": scenario, "status": "OK", "attempts": 1,
+    return {"task_id": task_id, "scenario": scenario, "status": "OK", "attempts": expected_attempts,
             "chunks": chunks, "bytes": len(collected), "header_seconds": header_seconds, "elapsed": elapsed,
             "recovered_from": None}
 
