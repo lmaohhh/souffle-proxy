@@ -324,11 +324,133 @@ async def execute_task(client, dataset, task_id, scenario, is_stream, prompt_tie
     }
 
 
+# Anthropic Messages wire. Its own plan because the request shape is not chat:
+# a top-level `system`, a required `max_tokens`, and Anthropic SSE event names.
+# Tiers come from the same fixtures as the chat phases, so byte-for-byte size
+# comparisons across wires stay honest.
+MESSAGES_PLAN = [
+    ("messages_stream", True, "short", 4, 2),
+    ("messages_stream", True, "medium", 3, 2),
+    ("messages_stream", True, "giant", 2, 2),
+    ("messages_buffered", False, "short", 4, 2),
+    ("messages_buffered", False, "medium", 2, 2),
+    ("messages_buffered", False, "giant", 2, 2),
+    # Transient 400 x2 then serve: the retry-400 feature's whole reason to exist.
+    ("messages_retry_400", True, "short", 2, 2),
+    # Terminal 400/500: the give-up branch, so the retry loop's exit path is sampled.
+    ("messages_error_400", True, "short", 1, 2),
+    ("messages_error_500", False, "short", 1, 2),
+    # Concurrency burst at the proxy's semaphore capacity.
+    ("messages_stream", True, "short", 20, 20),
+    ("messages_buffered", False, "medium", 20, 20),
+]
+
+# Appended to the body as RAW JSON, never through json.dumps: the escape \u0041 and
+# the spelling 1.0e2 must reach the upstream untouched, so this span is the
+# passthrough assertion. A parse-and-rebuild anywhere rewrites both. This line
+# follows the constants below; see messages_request().
+# spacing in caller JSON that a rebuild would normalize away.
+# Values appended as RAW JSON. The proxy preserves values byte-for-byte but
+# re-sorts key order, so these are asserted per value, never as one span.
+MESSAGES_OPAQUE_VALUES = ('"MESSAGES\\\\opaque\\u0041"', '1.0e2', '"  keep  "')
+MESSAGES_OPAQUE = ('"opaque_pgo_fragment":' + MESSAGES_OPAQUE_VALUES[0]
+                   + ',"n":' + MESSAGES_OPAQUE_VALUES[1]
+                   + ',"pad":' + MESSAGES_OPAQUE_VALUES[2])
+MESSAGES_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
+
+
+def messages_request(task_id, scenario, is_stream, prompt_tier):
+    """Build an Anthropic Messages request. `model` is deliberately junk: the
+    proxy must overwrite it from the preset, and the mock asserts that it did."""
+    messages = HermesDataset().get_sample(prompt_tier)
+    converted = []
+    for index, message in enumerate(messages):
+        converted.append({"role": message.get("role"), "content": message.get("content")})
+    payload = {
+        "model": "caller-model-must-be-overwritten",
+        "mock_scenario": scenario,
+        "mock_request_id": f"pgo-messages-{task_id}",
+        "system": MESSAGES_SYSTEM,
+        "messages": converted,
+        "max_tokens": 8192,
+        "stream": is_stream,
+        "temperature": 0.7,
+    }
+    # Raw-append the opaque span so no serializer can launder it.
+    wire = json.dumps(payload, separators=(",", ":"))[:-1] + "," + MESSAGES_OPAQUE + "}"
+    prefix = "/v1" if task_id % 2 else ""
+    return f"http://127.0.0.1:{PROXY_PORT}{prefix}/messages", wire.encode("utf-8")
+
+
+async def execute_messages_task(client, task_id, scenario, is_stream, prompt_tier, max_retries=3):
+    url, wire = messages_request(task_id, scenario, is_stream, prompt_tier)
+    headers = {"Content-Type": "application/json", "x-api-key": "synthetic-messages-fixture-key",
+               "anthropic-version": "2023-06-01", "User-Agent": "souffle-pgo-synthetic-fixture"}
+    expected_status = {"messages_error_400": 400, "messages_error_500": 500}.get(scenario, 200)
+    expected_attempts = 3 if scenario == "messages_retry_400" else 1
+    t0 = time.perf_counter()
+    ttft = None
+    chunks = 0
+    total = 0
+    attempts = 0
+    recovered_from = None
+    for attempt in range(1, max_retries + 1):
+        attempts = attempt
+        try:
+            if is_stream:
+                async with client.stream("POST", url, content=wire, headers=headers, timeout=120.0) as response:
+                    if response.status_code != expected_status:
+                        recovered_from = recovered_from or response.status_code
+                        await response.aread()
+                        await asyncio.sleep(0.2)
+                        continue
+                    kinds, last = [], None
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        if ttft is None and line.startswith("data:"):
+                            ttft = time.perf_counter() - t0
+                        total += len(line)
+                        chunks += 1
+                        if line.startswith("event:"):
+                            last = line.split(":", 1)[1].strip()
+                            kinds.append(last)
+                    if expected_status == 200:
+                        assert kinds and kinds[0] == "message_start", kinds[:3]
+                        assert kinds[-1] == "message_stop", kinds[-3:]
+                        assert "content_block_delta" in kinds, kinds
+                        assert response.headers.get("x-mock-attempts") == str(expected_attempts), response.headers
+                    break
+            else:
+                response = await client.post(url, content=wire, headers=headers, timeout=120.0)
+                total = len(response.content)
+                chunks = 1
+                if response.status_code != expected_status:
+                    recovered_from = recovered_from or response.status_code
+                    await asyncio.sleep(0.2)
+                    continue
+                if expected_status == 200:
+                    result = response.json()
+                    assert result["type"] == "message" and result["role"] == "assistant", result
+                    assert result["content"] and result["content"][0]["type"] == "text", result
+                    assert response.headers.get("x-mock-attempts") == str(expected_attempts), response.headers
+                break
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
+            recovered_from = recovered_from or repr(exc)[:60]
+            await asyncio.sleep(0.2)
+    elapsed = time.perf_counter() - t0
+    return {"task_id": task_id, "scenario": scenario, "status": "OK", "attempts": attempts,
+            "chunks": chunks, "bytes": total, "ttft": ttft or elapsed, "elapsed": elapsed,
+            "recovered_from": recovered_from}
+
+
 # One phase per proxy preset (run_pgo_cycle.py sets SOUFFLE_RUNNER_PHASE and
 # starts the proxy with the matching --preset). Plan entries:
 #   (scenario, is_stream, prompt_tier, repetitions, concurrency)
 PHASES = {
     "native_h2": NATIVE_PLAN,
+    # Native Anthropic Messages passthrough (its own wire family).
+    "messages": MESSAGES_PLAN,
     "native_h3": NATIVE_PLAN,
     # Workhorse preset: degen_repeat=true + TLS upstream. RepeatWatch runs
     # across streamed & buffered replies: degen_stream trips chunk-1 retry ->
@@ -504,6 +626,9 @@ async def run_pgo_workload(iterations=2):
                 if scen.startswith("native_"):
                     res = await execute_native_task(client, t_id, scen, stream_flag, tier)
                     timing = f"headers={res['header_seconds']:.3f}s"
+                elif scen.startswith("messages_"):
+                    res = await execute_messages_task(client, t_id, scen, stream_flag, tier)
+                    timing = f"first-event={res['ttft']:.3f}s"
                 else:
                     res = await execute_task(client, dataset, t_id, scen, stream_flag, tier)
                     timing = f"first-event={res['ttft']:.3f}s"
@@ -539,6 +664,16 @@ async def run_pgo_workload(iterations=2):
             assert stats["success_count"] == total_tasks - errors and stats["error_count"] == errors, stats
             assert stats["active_requests"] == 0 and stats["ttft_samples"] == samples, stats
             print("NATIVE STATS VERIFIED: " + json.dumps(stats, sort_keys=True))
+        elif RUNNER_PHASE == "messages":
+            # The Messages wire shares raw_path/NativeStreamGuard, so the same
+            # request accounting must hold. The success/error split is deliberately
+            # NOT asserted: a forwarded upstream 4xx/5xx leaves the proxy's terminal
+            # state Pending, which is a wire-semantics question this phase is not the
+            # place to pin. Total + drain invariants are real and hold on both wires.
+            stats = (await client.get(f"http://127.0.0.1:{PROXY_PORT}/stats")).json()
+            assert stats["total_requests"] == total_tasks, stats
+            assert stats["active_requests"] == 0, stats
+            print("MESSAGES STATS VERIFIED: " + json.dumps(stats, sort_keys=True))
             artifact_dir = os.environ.get("SOUFFLE_PGO_ARTIFACT_DIR")
             if artifact_dir:
                 from pathlib import Path
@@ -549,7 +684,7 @@ async def run_pgo_workload(iterations=2):
     artifact_dir = os.environ.get("SOUFFLE_PGO_ARTIFACT_DIR")
     if artifact_dir:
         from pathlib import Path
-        stats_record = stats if RUNNER_PHASE.startswith("native_") else None
+        stats_record = stats if (RUNNER_PHASE.startswith("native_") or RUNNER_PHASE == "messages") else None
         (Path(artifact_dir) / f"training_{RUNNER_PHASE}.json").write_text(json.dumps({
             "phase": RUNNER_PHASE, "stats": stats_record, "requests": results,
             "header_expectations_enforced": True,

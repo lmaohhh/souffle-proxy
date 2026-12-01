@@ -70,8 +70,30 @@ KEY_FILE = SCRIPT_DIR / "mock_key.pem"
 
 # Synthetic native Responses fixtures only: these are not provider ciphertext.
 NATIVE_RAW_MARKER = rb'"encrypted_content":"PGO\\opaque\u0041"'
+# Messages fixture identity. MESSAGES_MODEL is what the preset's `model` must be
+# force-written to; OPUS_SENTINEL is an opaque fragment that must survive the
+# proxy's parse/serialize pass byte-identically.
+MESSAGES_MODEL = "claude-opus-5-5"
+# A top-level key whose VALUE carries raw escapes and a spelling serde would
+# normalize if it ever parsed it. The proxy stores message bodies as RawValue, so
+# these bytes must arrive verbatim; a rebuild turns \u0041 into A and 1.0e2 into
+# 100.0. Checking the raw span is therefore a real passthrough assertion.
+# Values that must cross the proxy byte-identically. The proxy keeps the body as a
+# key->RawValue map, so VALUES survive verbatim while KEY ORDER is re-sorted;
+# asserting a span across keys would fail on a correct proxy.
+OPUS_SENTINELS = (rb'"MESSAGES\\opaque\u0041"', rb"1.0e2", rb'"  keep  "')
+
 NATIVE_ATTEMPTS = {}
 FILTER_ROTATION_STATE = {}
+# Ground-truth wire accounting. A profile record existing for a function proves
+# nothing about whether the request path that calls it was ever exercised (atexit
+# flushes the whole counter array, cold blocks included), and v0-mangled symbols
+# cannot be reliably matched by name. So the harness proves coverage the only
+# honest way: the upstream counts the requests it actually received, per path.
+WIRE_STATS = {"paths": {}, "scenarios": {}, "messages_attempts": {}}
+
+def record_wire(path):
+    WIRE_STATS["paths"][path] = WIRE_STATS["paths"].get(path, 0) + 1
 
 
 def validate_expected_headers(raw_headers, expected):
@@ -300,6 +322,13 @@ class H2ServerProtocol(asyncio.Protocol):
         path = headers.get(":path", "")
         method = headers.get(":method", "POST")
 
+        # 0. Harness control plane: ground-truth wire counters. Never proxied -
+        #    the proxy only builds /v1/* URIs, so this is unreachable from the SUT.
+        if path == "/__pgo/stats":
+            self.send_headers(stream_id, 200, "application/json")
+            await self.send_data_async(stream_id, json.dumps(WIRE_STATS).encode("utf-8"), end_stream=True)
+            return
+
         # 1. Models catalog
         if path.endswith("/models") or path == "/v1/models":
             self.send_headers(stream_id, 200, "application/json")
@@ -377,8 +406,12 @@ class H2ServerProtocol(asyncio.Protocol):
             return
 
         native_path = path.partition("?")[0]
+        record_wire(native_path)
         if native_path in ("/v1/responses", "/v1/responses/compact", "/v1/responses/input_tokens"):
             await self._send_native_response(stream_id, native_path, parsed_body, body)
+            return
+        if native_path in ("/v1/messages", "/messages"):
+            await self._send_messages_response(stream_id, parsed_body, body)
             return
 
         stream = parsed_body.get("stream", False)
@@ -630,6 +663,109 @@ class H2ServerProtocol(asyncio.Protocol):
         # Split inside CRLF and JSON tokens to sample the incremental observer.
         for offset in range(0, len(wire), 73):
             await self.send_data_async(stream_id, wire[offset:offset + 73], end_stream=offset + 73 >= len(wire))
+            await asyncio.sleep(0)
+
+    async def _send_messages_response(self, stream_id, payload, raw_body):
+        """Anthropic Messages fixture.
+
+        Asserts the parts of the wire the proxy is responsible for: the model is
+        force-overwritten from the preset, `max_tokens` survives, the preset's
+        injected `system` block arrives, and opaque message content is forwarded
+        byte-identically. Anything else is the caller's business - that is what
+        makes this a real passthrough test rather than a shape check.
+
+        Streaming emits the real Anthropic event order (message_start ->
+        content_block_start -> content_block_delta(ies) -> content_block_stop ->
+        message_delta -> message_stop). `message_stop` is both the terminal event
+        and the proxy's success sentinel, so the ordering is load-bearing.
+        """
+        model = payload.get("model")
+        messages = payload.get("messages")
+        scenario = payload.get("mock_scenario", "messages_stream")
+        WIRE_STATS["scenarios"][scenario] = WIRE_STATS["scenarios"].get(scenario, 0) + 1
+
+        request_id = payload.get("mock_request_id", "missing-messages-request-id")
+        attempt = WIRE_STATS["messages_attempts"].get(request_id, 0) + 1
+        WIRE_STATS["messages_attempts"][request_id] = attempt
+        extra = [("x-mock-attempts", str(attempt)), ("x-request-id", request_id)]
+
+        problems = []
+        if not isinstance(messages, list) or not messages:
+            problems.append("messages[] missing or empty")
+        if model != MESSAGES_MODEL:
+            problems.append(f"model not force-overwritten (got {model!r})")
+        if not isinstance(payload.get("max_tokens"), int):
+            problems.append("max_tokens missing")
+        if not isinstance(payload.get("system"), (str, list)):
+            problems.append("injected system block missing")
+        if not all(span in raw_body for span in OPUS_SENTINELS):
+            problems.append("opaque message content was rebuilt or re-escaped")
+        if problems:
+            self.send_headers(stream_id, 500, "application/json", extra_headers=extra)
+            await self.send_data_async(
+                stream_id,
+                json.dumps({"type": "error", "error": {"type": "fixture_policy", "message": "; ".join(problems)}}).encode("utf-8"),
+                end_stream=True,
+            )
+            return
+
+        # Transient failure injection: 400 twice, then serve. This is the path the
+        # retry-400 feature exists for (the relay's temporary rejections), so the
+        # retry loop gets real coverage instead of only the native Responses arm.
+        if scenario == "messages_retry_400" and attempt <= 2:
+            self.send_headers(stream_id, 400, "application/json", extra_headers=extra + [("retry-after", "1")])
+            await self.send_data_async(stream_id, json.dumps({"type": "error", "error": {
+                "type": "invalid_request_error", "message": "Synthetic transient rejection fixture"}}).encode("utf-8"),
+                end_stream=True)
+            return
+        if scenario == "messages_error_400":
+            self.send_headers(stream_id, 400, "application/json", extra_headers=extra)
+            await self.send_data_async(stream_id, json.dumps({"type": "error", "error": {
+                "type": "invalid_request_error", "message": "Synthetic terminal 400 fixture"}}).encode("utf-8"),
+                end_stream=True)
+            return
+        if scenario == "messages_error_500":
+            self.send_headers(stream_id, 500, "application/json", extra_headers=extra)
+            await self.send_data_async(stream_id, json.dumps({"type": "error", "error": {
+                "type": "api_error", "message": "Synthetic 500 fixture"}}).encode("utf-8"), end_stream=True)
+            return
+
+        usage = {"input_tokens": 128, "output_tokens": 16,
+                 "cache_creation_input_tokens": 0, "cache_read_input_tokens": 64}
+
+        if not payload.get("stream"):
+            result = {"id": "msg_pgo_fixture", "type": "message", "role": "assistant", "model": model,
+                      "content": [{"type": "text", "text": "Synthetic non-streaming Messages fixture."}],
+                      "stop_reason": "end_turn", "stop_sequence": None, "usage": usage}
+            self.send_headers(stream_id, 200, "application/json", extra_headers=extra)
+            await self.send_data_async(stream_id, json.dumps(result).encode("utf-8"), end_stream=True)
+            return
+
+        events = [
+            {"type": "message_start", "message": {"id": "msg_pgo_fixture", "type": "message", "role": "assistant",
+                                                   "model": model, "content": [], "stop_reason": None,
+                                                   "stop_sequence": None, "usage": {"input_tokens": 128, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "thinking", "thinking": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "Synthetic reasoning delta for the observer."}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "text_delta", "text": "Synthetic streaming Messages fixture."}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+             "usage": {"output_tokens": 16}},
+            {"type": "message_stop"},
+        ]
+        wire = b"".join((f"event: {event['type']}\r\ndata: " + json.dumps(event) + "\r\n\r\n").encode("utf-8")
+                        for event in events)
+        self.send_headers(stream_id, 200, "text/event-stream", extra_headers=extra)
+        await asyncio.sleep(0.02)
+        # Split mid-token so the incremental SSE observer is exercised, not just the
+        # whole-event fast path.
+        for offset in range(0, len(wire), 71):
+            await self.send_data_async(stream_id, wire[offset:offset + 71], end_stream=offset + 71 >= len(wire))
             await asyncio.sleep(0)
 
     async def _send_degen_stream(self, stream_id: int, parsed_body: dict, midstream: bool = False):

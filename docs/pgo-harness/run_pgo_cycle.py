@@ -72,6 +72,7 @@ PRESET_PHASES = [
     ("mock+mock-multi", "dual", "Dual-slot routing: deepseek-souffle -> slot 1, deepseek-sol -> slot 2"),
     ("mock+mock-native-h2", "native_h2", "Responses H2 TLS in slot 2: raw input, SSE, auxiliary operations, HTTP retries and terminal 400"),
     ("mock-native-h3+mock-h3", "native_h3", "Responses H3 in slot 1: raw input, SSE, auxiliary operations, HTTP retries and terminal 400"),
+    ("mock-native-messages", "messages", "Anthropic Messages passthrough: SSE event order, buffered replies, retry-400, terminal 4xx/5xx, C=20 burst"),
 ]
 
 # Cap proxy-side retries during the training run. Production default is 15
@@ -79,6 +80,23 @@ PRESET_PHASES = [
 # burn ~3 minutes. The retry-loop code is identical at any cap (max_retry is a
 # runtime config value, not a compile-time constant), so capping bounds the
 # run time without changing which branches the profile samples.
+# Upstream paths each phase MUST have produced, checked against the mock's own
+# counters (never inferred from profile contents).
+REQUIRED_PATHS = {
+    "mock": ["/v1/chat/completions"],
+    "multi": ["/v1/chat/completions"],
+    "prepend": ["/v1/chat/completions"],
+    "failover": ["/v1/chat/completions"],
+    "h3": ["/v1/chat/completions"],
+    "h3_pout": ["/v1/chat/completions"],
+    "dual": ["/v1/chat/completions"],
+    "native_h2": ["/v1/responses"],
+    "native_h3": ["/v1/responses"],
+    # The phase exists to train the Messages wire; if the proxy answered locally
+    # (guard, bad preset) the mock sees nothing and this fails loudly.
+    "messages": ["/v1/messages"],
+}
+
 TRAINING_MAX_RETRY = "3"
 
 # Wall-clock guards (audit fix 2026-10-15): a wedged cargo build or hung runner
@@ -89,6 +107,22 @@ PHASE_TIMEOUT = int(os.environ.get("PGO_PHASE_TIMEOUT", "1200"))
 
 def log(msg):
     print(f"\n[PGO-CYCLE] {msg}", flush=True)
+
+
+def make_run_dir(intent="pgo"):
+    """runs/<YYYY-MM-DD>-<short-rev>-<intent>/ next to the harness, for evidence."""
+    def _run(cmd):
+        return subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, text=True).stdout.strip()
+    rev = (_run(["git", "rev-parse", "--short", "HEAD"]) or "unknown").strip()
+    runs = os.path.join(BENCH_DIR, "runs")
+    name = f"{time.strftime('%Y-%m-%d')}-{rev}-{intent}"
+    path = os.path.join(runs, name)
+    suffix = 2
+    while os.path.exists(path):
+        path = os.path.join(runs, f"{name}-{suffix}")
+        suffix += 1
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def capture_revision():
@@ -123,6 +157,11 @@ def write_manifest(revision, profraw_files, merged_file, build_stats):
     manifest = {
         "revision": revision,
         "cargo_args": pgo_extra_cargo_args(),
+        # The flags the shipped binary was actually compiled with. Without this a
+        # plain `cargo build --release` is indistinguishable from a PGO artifact
+        # once the file has been copied to the deploy folder -- which is exactly
+        # the confusion a provenance record is supposed to prevent.
+        "profile_use_rustflags": build_stats.get("rustflags"),
         "preset_phases": [list(phase) for phase in PRESET_PHASES],
         "harness_sha256": {
             name: _sha256(os.path.join(BENCH_DIR, name))
@@ -140,6 +179,8 @@ def write_manifest(revision, profraw_files, merged_file, build_stats):
         "final_binary": build_stats,
         "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    manifest["run_dir"] = ARTIFACT_DIR
+    manifest["required_paths"] = REQUIRED_PATHS
     for dest in (
         os.path.join(PGO_DATA_DIR, "pgo_manifest.json"),
         os.path.join(ARTIFACT_DIR, "pgo_manifest.json"),
@@ -200,8 +241,18 @@ def check_prerequisites():
 
 
 def clean_pgo_data():
+    """Start from an empty profile directory.
+
+    Deliberately NOT a "clean if it looks stale" heuristic: merging a .profraw from
+    a different revision silently produces counters for functions that no longer
+    exist, and llvm-profdata accepts it. A cycle always trains from scratch.
+    """
     if os.path.exists(PGO_DATA_DIR):
-        log(f"Cleaning existing PGO data in {PGO_DATA_DIR}...")
+        leftover = glob.glob(os.path.join(PGO_DATA_DIR, "*.profraw")) + \
+                   glob.glob(os.path.join(PGO_DATA_DIR, "*.profdata"))
+        if leftover:
+            log(f"Discarding {len(leftover)} stale profile artifact(s) from {PGO_DATA_DIR} "
+                f"(a previous revision's data can never be mixed into this cycle).")
         for f in glob.glob(os.path.join(PGO_DATA_DIR, "*")):
             try:
                 if os.path.isdir(f):
@@ -322,6 +373,15 @@ def build_mock_config():
                 "inject": {"reasoning": {"effort": "max", "summary": "detailed"}},
                 "session_filter": {"mode": "rotate"},
             },
+            "mock-native-messages": {
+                "name": "mock-native-messages", "api_mode": "messages",
+                "model": "claude-opus-5-5", "key_env": "SOUFFLE_API_KEY",
+                "upstream_bases": [upstream_base], "brotli": True,
+                # The relay gates non-Claude-Code clients on a top-level `system`
+                # block, which is exactly what inject.system exists for; training
+                # the inject path is the point, not an extra.
+                "inject": {"system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}]},
+            },
             "mock-native-h3": {
                 "name": "mock-native-h3", "api_mode": "responses",
                 "model": "Souffle-6.1", "key_env": "SOUFFLE_API_KEY",
@@ -340,10 +400,32 @@ def build_mock_config():
     return config
 
 
+HARNESS_CONFIG_MARKER = "_pgo_harness_config"
+
 def setup_mock_config():
+    """Write the training config into target/release.
+
+    target/release is also what proxy-update.bat copies from into the LIVE relay
+    folder (C:\\Users\\souffle\\proxy-rs), and it copies config.json too. Silently
+    overwriting an operator's config there would take the live bridge down with a
+    config full of loopback mock presets. So: never replace a config this harness
+    did not write. Rename it aside, and say so.
+    """
     config_path = os.path.join(TARGET_RELEASE_DIR, "config.json")
     os.makedirs(TARGET_RELEASE_DIR, exist_ok=True)
     mock_config = build_mock_config()
+    mock_config[HARNESS_CONFIG_MARKER] = True
+    if os.path.exists(config_path):
+        try:
+            existing = json.loads(open(config_path, encoding="utf-8").read())
+        except Exception:
+            existing = {}
+        if not existing.get(HARNESS_CONFIG_MARKER):
+            aside = config_path + ".pre-pgo"
+            if not os.path.exists(aside):
+                shutil.copy2(config_path, aside)
+            log(f"WARNING: {config_path} was an operator config; preserved at {aside} "
+                f"before the harness overwrote it with mock presets.")
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(mock_config, f, indent=2)
     log(f"Configured {len(mock_config['presets'])} presets pointing at {UPSTREAM_SCHEME} "
@@ -359,6 +441,17 @@ def pgo_extra_cargo_args() -> list:
     """
     raw = os.environ.get("SOUFFLE_PGO_CARGO_ARGS", "").strip()
     return shlex.split(raw) if raw else []
+
+
+def pgo_rustflags(merged_file=None):
+    """One definition of the flag string per phase, so instrument and use can
+    never drift apart (a profile is only valid for the flags it was built with)."""
+    if merged_file is None:
+        return f"-C target-cpu=native -Cprofile-generate={PGO_DATA_DIR.replace(chr(92), '/')}"
+    return (
+        f"-C target-cpu=native -Cprofile-use={merged_file.replace(chr(92), '/')} "
+        f"-Cllvm-args=-pgo-warn-missing-function"
+    )
 
 
 def step1_build_instrumented():
@@ -381,14 +474,44 @@ def step1_build_instrumented():
     # hook. The CTRL_BREAK-first shutdown ladder below is what makes that safe —
     # a TerminateProcess/kill fallback loses the profile, so avoid killing the
     # proxy mid-training.
-    env["RUSTFLAGS"] = f"-C target-cpu=native -Cprofile-generate={pgo_dir_norm}"
+    env["RUSTFLAGS"] = pgo_rustflags()
 
     cmd = [os.path.join(REPO_DIR, "scripts", "build.bat"), "build", "--release", "--locked"] + pgo_extra_cargo_args()
     log(f"Executing: {' '.join(cmd)} with RUSTFLAGS={env['RUSTFLAGS']}")
+    # Streaming output: a long instrumentation build must not look like a hang, and
+    # its log is the only evidence of what rustc was actually asked to do.
     res = subprocess.run(cmd, cwd=REPO_DIR, env=env, timeout=BUILD_TIMEOUT)
     if res.returncode != 0:
         raise RuntimeError("Cargo build (instrumented) failed.")
+    verify_instrumented_binary()
     log("Instrumented build succeeded.")
+
+
+def verify_instrumented_binary():
+    """Fail loudly if the build did not actually get instrumented.
+
+    A PGO cycle whose "instrumented" binary has no profile runtime produces no
+    .profraw at all, and the failure surfaces much later as a confusing merge
+    error. The profile runtime is a static initializer, so it lands in .tls
+    (thread-local registration) - if neither section carries the telltale symbol
+    the build silently ignored RUSTFLAGS.
+    """
+    dumpbin = None
+    for root in (os.environ.get("ProgramFiles", r"C:\\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\\Program Files (x86)")):
+        for entry in glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC", "Tools", "MSVC", "*", "bin", "Hostx64", "x64", "dumpbin.exe")):
+            dumpbin = entry
+    if not dumpbin:
+        log("dumpbin not found; skipping the instrumented-binary symbol check.")
+        return
+    out = subprocess.run([dumpbin, "/SYMBOLS", PROXY_EXE], capture_output=True, text=True, errors="replace")
+    symbols = out.stdout + out.stderr
+    if "__llvm_profile" not in symbols and "__profc_" not in symbols:
+        raise RuntimeError(
+            "Instrumented build produced no profile runtime symbols (__llvm_profile/__profc_) "
+            "-- RUSTFLAGS did not reach rustc, so this cycle would train nothing."
+        )
+    log("Instrumented binary verified: profile runtime present.")
 
 
 def wait_for_health(port, timeout=15.0, process=None):
@@ -422,6 +545,37 @@ def wait_for_port(port, timeout=20.0, process=None):
         except OSError:
             time.sleep(0.3)
     return False
+
+
+def wire_stats(timeout=5.0):
+    """Ground truth from the mock: which upstream paths were actually hit.
+
+    Why this exists: a .profraw record per function proves nothing about coverage.
+    Instrumentation emits counters for every block, and atexit flushes the whole
+    array - a function that never ran has zero counts, not a missing record. With
+    v0-mangled symbol names, name-based "was this exercised" checks are guesses.
+    The mock's own request counter is not a guess.
+    """
+    url = f"http://127.0.0.1:{UPSTREAM_PORT}/__pgo/stats"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Mock wire-stats endpoint unreachable at {url}: {exc}")
+
+
+def assert_wire_coverage(phase_label, required_paths):
+    """Fail the cycle when a phase never sent the traffic it exists to train."""
+    stats = wire_stats()
+    paths = stats.get("paths", {})
+    missing = [path for path in required_paths if not paths.get(path)]
+    if missing:
+        raise RuntimeError(
+            f"Phase '{phase_label}' produced no upstream traffic on {missing} "
+            f"(observed: {paths or 'none'}) -- its training intent was not fulfilled."
+        )
+    log(f"Phase '{phase_label}' wire coverage OK: " + ", ".join(f"{path}={paths[path]}" for path in required_paths))
+    return paths
 
 
 def start_proxy(preset_name):
@@ -520,6 +674,9 @@ def step2_and_3_run_training_workload():
                 else:
                     if res.returncode != 0:
                         raise RuntimeError(f"Training phase '{runner_phase}' failed with exit code {res.returncode}")
+                # Prove the phase trained the wire it claims to, not just that the
+                # runner exited 0.
+                assert_wire_coverage(runner_phase, REQUIRED_PATHS.get(runner_phase, ["/v1/chat/completions"]))
             finally:
                 log(f"=== PHASE '{preset_name}': graceful shutdown to flush counters ===")
                 shutdown_proxy(proxy_proc)
@@ -564,6 +721,18 @@ def step2_and_3_run_training_workload():
     if not profraw_files:
         raise RuntimeError("No .profraw profile files were generated!")
 
+    # Copy the per-phase files and the mock's wire counters into the run dir: the
+    # audits read them from there, and PGO_DATA_DIR gets wiped by the next cycle.
+    for pf in profraw_files:
+        shutil.copy2(pf, os.path.join(ARTIFACT_DIR, os.path.basename(pf)))
+    try:
+        wire = wire_stats()
+        with open(os.path.join(ARTIFACT_DIR, "wire_coverage.json"), "w", encoding="utf-8") as f:
+            json.dump(wire, f, indent=2, sort_keys=True)
+        log(f"Wire coverage recorded: {json.dumps(wire.get('paths', {}), sort_keys=True)}")
+    except Exception as exc:
+        log(f"WARNING: could not record wire coverage: {exc}")
+
 
 def step6_merge_profiles():
     log("=== STEP 6: Merging Profile Data with llvm-profdata ===")
@@ -604,10 +773,7 @@ def step7_build_pgo_optimized(merged_file):
     # no profile data. The audit found this flag documented but never wired
     # into the harness, so "zero missing-function warnings" claims had no
     # artifact backing; the count is now captured and recorded in the manifest.
-    env["RUSTFLAGS"] = (
-        f"-C target-cpu=native -Cprofile-use={merged_norm} "
-        f"-Cllvm-args=-pgo-warn-missing-function"
-    )
+    env["RUSTFLAGS"] = pgo_rustflags(merged_file)
 
     cmd = [os.path.join(REPO_DIR, "scripts", "build.bat"), "build", "--release", "--locked"] + pgo_extra_cargo_args()
     log(f"Executing: {' '.join(cmd)} with RUSTFLAGS={env['RUSTFLAGS']}")
@@ -652,6 +818,7 @@ def step7_build_pgo_optimized(merged_file):
         "path": PROXY_EXE,
         "bytes": size_bytes,
         "sha256": h,
+        "rustflags": pgo_rustflags(),
         "profile_use_warnings": len(warn_lines),
         "warnings_log": warn_file,
         "pre_pgo_baseline": os.path.join(ARTIFACT_DIR, "souffle_proxy_pre_pgo.exe"),
@@ -662,6 +829,13 @@ def main():
     check_prerequisites()
     revision = capture_revision()
     log(f"Source revision: {revision['head']} (dirty={revision['dirty']}) | {revision['rustc']}")
+    # Archive this cycle under runs/<date>-<rev>-<intent>/ and have every artifact
+    # (manifest, profraw copy, warnings log) land there. Without this the audits
+    # in audit_responses_profiles.py have no run directory to point at, and a
+    # cycle's evidence is overwritten by the next cycle.
+    global ARTIFACT_DIR
+    ARTIFACT_DIR = make_run_dir(intent=os.environ.get("SOUFFLE_PGO_RUN_INTENT", "pgo"))
+    log(f"Run artifact directory: {ARTIFACT_DIR}")
     clean_pgo_data()
     # Start manifest: survives a mid-cycle crash and pins the revision.
     with open(os.path.join(PGO_DATA_DIR, "pgo_manifest.json"), "w", encoding="utf-8") as f:

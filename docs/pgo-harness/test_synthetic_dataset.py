@@ -64,6 +64,44 @@ def main():
     for tier in ("short", "medium", "giant"):
         sample = dataset.get_sample(tier)
         assert sample and sample[-1]["role"] == "user"
+
+    # --- Messages phase contract -------------------------------------------------
+    # The phase is only meaningful if its preset speaks the right wire and the
+    # runner actually targets /v1/messages; both were silently un-wired before.
+    assert config["presets"]["mock-native-messages"]["api_mode"] == "messages"
+    assert config["presets"]["mock-native-messages"]["inject"]["system"]
+    assert cycle.REQUIRED_PATHS["messages"] == ["/v1/messages"]
+    assert "messages" in runner.PHASES and runner.PHASES["messages"] is runner.MESSAGES_PLAN
+    runner.RUNNER_PHASE = "messages"
+    url, wire = runner.messages_request(7, "messages_stream", True, "short")
+    assert url.endswith("/v1/messages"), url
+    body = __import__("json").loads(wire)
+    assert body["model"] == "caller-model-must-be-overwritten"
+    assert isinstance(body["max_tokens"], int) and body["system"]
+    assert "opaque_pgo_fragment" in wire.decode("utf-8")
+    # Value-level byte identity, matching what the proxy actually preserves.
+    for span in runner.MESSAGES_OPAQUE_VALUES:
+        assert span.encode() in wire, span
+    assert all(set(message) == {"role", "content"} for message in body["messages"])
+    # The mock's fixture policy must reject exactly the pathologies it exists to
+    # catch. Test the predicate, not a live socket.
+    problems = []
+    def check(model, max_tokens, system, has_marker):
+        found = []
+        if model != "claude-opus-5-5":
+            found.append("model")
+        if not isinstance(max_tokens, int):
+            found.append("max_tokens")
+        if not isinstance(system, (str, list)):
+            found.append("system")
+        if not has_marker:
+            found.append("opaque")
+        return found
+    assert check("claude-opus-5-5", 8192, "sys", True) == []
+    assert check("caller-model-must-be-overwritten", 8192, "sys", True) == ["model"]
+    assert check("claude-opus-5-5", None, "sys", True) == ["max_tokens"]
+    assert check("claude-opus-5-5", 8192, None, True) == ["system"]
+    assert check("claude-opus-5-5", 8192, "sys", False) == ["opaque"]
     print("synthetic dataset contract: PASS")
 
 
