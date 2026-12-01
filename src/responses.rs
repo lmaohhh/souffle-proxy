@@ -8,6 +8,7 @@ pub(crate) enum ApiMode {
     #[default]
     ChatCompletions,
     Responses,
+    Messages,
 }
 
 impl ApiMode {
@@ -16,7 +17,8 @@ impl ApiMode {
             None => Ok(Self::ChatCompletions),
             Some(Value::String(s)) if s == "chat_completions" => Ok(Self::ChatCompletions),
             Some(Value::String(s)) if s == "responses" => Ok(Self::Responses),
-            _ => Err("'api_mode' must be 'chat_completions' or 'responses'"),
+            Some(Value::String(s)) if s == "messages" => Ok(Self::Messages),
+            _ => Err("'api_mode' must be 'chat_completions', 'responses' or 'messages'"),
         }
     }
 
@@ -24,6 +26,7 @@ impl ApiMode {
         match self {
             Self::ChatCompletions => "chat_completions",
             Self::Responses => "responses",
+            Self::Messages => "messages",
         }
     }
 }
@@ -35,6 +38,7 @@ pub(crate) enum Operation {
     Create,
     Compact,
     InputTokens,
+    Messages,
 }
 
 impl Operation {
@@ -43,6 +47,7 @@ impl Operation {
             "/v1/responses" | "/responses" => Self::Create,
             "/v1/responses/compact" | "/responses/compact" => Self::Compact,
             "/v1/responses/input_tokens" | "/responses/input_tokens" => Self::InputTokens,
+            "/v1/messages" | "/messages" => Self::Messages,
             _ => Self::Chat,
         }
     }
@@ -57,6 +62,7 @@ impl Operation {
             Self::Create => target.responses_uri.clone(),
             Self::Compact => target.compact_uri.clone(),
             Self::InputTokens => target.input_tokens_uri.clone(),
+            Self::Messages => target.messages_uri.clone(),
         }
     }
 }
@@ -195,6 +201,43 @@ fn reject_stored_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), St
     Ok(())
 }
 
+/// Anthropic Messages body policy. Deliberately minimal: the wire body is opaque to this
+/// proxy (the caller's `system`, thinking, tool blocks and betas ride through untouched).
+/// Only two things are imposed, mirroring what a Messages client always has:
+///
+/// * `max_tokens` is REQUIRED by the Anthropic schema. If the caller omitted it we must not
+///   invent a value — but a preset `inject` may supply one, so we only reject when neither
+///   is present. (Note: a flaky upstream may not enforce it; that is the upstream's business.)
+/// * `model` is force-written from the preset, same as every other mode.
+///
+/// `inject` applies with the Messages structural exemptions (`messages`, `stream`, `model`)
+/// only — matching chat-mode semantics. `system` is deliberately NOT exempt: if an operator
+/// puts it in `inject` they are overriding the caller's system block on purpose (some relays
+/// gate on a literal string there), and a whole-value overwrite is what `inject` means.
+fn prepare_messages_payload(
+    mut map: BTreeMap<String, Box<RawValue>>,
+    config: &Config,
+) -> Result<(UpstreamPayload, bool), String> {
+    let stream = map.get("stream").is_some_and(|v| v.get().trim() == "true");
+    for (key, value) in &config.inject_raw {
+        if matches!(key.as_str(), "messages" | "stream" | "model") {
+            continue;
+        }
+        map.insert(key.clone(), value.clone());
+    }
+    if !map.contains_key("max_tokens") {
+        return Err("Anthropic Messages requires 'max_tokens'".into());
+    }
+    map.insert("model".into(), config.models_raw[0].clone());
+    Ok((
+        UpstreamPayload {
+            map,
+            spliced_messages: None,
+        },
+        stream,
+    ))
+}
+
 fn prepare_payload(
     mut map: BTreeMap<String, Box<RawValue>>,
     config: &Config,
@@ -295,19 +338,29 @@ pub(crate) async fn raw_path(
         .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
         .unwrap_or_default();
     let slot_index = if options.operation.native() {
-        let mut response_slots = state
+        // Messages is its own wire family: never satisfy it from a Responses preset.
+        let wanted = if options.operation == Operation::Messages {
+            ApiMode::Messages
+        } else {
+            ApiMode::Responses
+        };
+        let mut candidates = state
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, slot)| slot.config.api_mode == ApiMode::Responses)
+            .filter(|(_, slot)| slot.config.api_mode == wanted)
             .map(|(index, _)| index);
-        match (response_slots.next(), response_slots.next()) {
+        match (candidates.next(), candidates.next()) {
             (Some(index), None) => index,
             (Some(_), Some(_)) => {
                 return local_error(
                     &state,
                     StatusCode::BAD_REQUEST,
-                    "Native Responses endpoint is ambiguous: configure only one Responses preset",
+                    &format!(
+                        "Native {} endpoint is ambiguous: configure only one {} preset",
+                        wanted.as_str(),
+                        wanted.as_str()
+                    ),
                 );
             }
             (None, _) => select_slot_index(&model, state.slots.len()),
@@ -316,12 +369,44 @@ pub(crate) async fn raw_path(
         select_slot_index(&model, state.slots.len())
     };
     let preset = state.slots[slot_index].clone();
-    if preset.config.api_mode != ApiMode::Responses {
-        return local_error(&state, StatusCode::BAD_REQUEST, "Selected preset uses chat_completions; configure api_mode: responses for native Responses requests");
+    match preset.config.api_mode {
+        ApiMode::Responses if options.operation != Operation::Messages => {}
+        ApiMode::Messages if options.operation == Operation::Messages => {}
+        ApiMode::ChatCompletions => {
+            return local_error(
+                &state,
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Selected preset uses chat_completions; configure api_mode: {} for native {} requests",
+                    if options.operation == Operation::Messages { "messages" } else { "responses" },
+                    if options.operation == Operation::Messages { "Messages" } else { "Responses" },
+                ),
+            );
+        }
+        other => {
+            return local_error(
+                &state,
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Selected preset uses {}; this request needs a {} preset",
+                    other.as_str(),
+                    if options.operation == Operation::Messages { "messages" } else { "responses" },
+                ),
+            );
+        }
     }
-    let (payload, stream) = match prepare_payload(map, &preset.config, options.operation) {
-        Ok(result) => result,
-        Err(message) => return local_error(&state, StatusCode::BAD_REQUEST, &message),
+    let (payload, stream) = if options.operation == Operation::Messages {
+        // Anthropic Messages: the native build is the only extra policy. The body stays
+        // opaque; the caller's `system` block, betas and thinking are forwarded untouched.
+        match prepare_messages_payload(map, &preset.config) {
+            Ok(result) => result,
+            Err(message) => return local_error(&state, StatusCode::BAD_REQUEST, &message),
+        }
+    } else {
+        match prepare_payload(map, &preset.config, options.operation) {
+            Ok(result) => result,
+            Err(message) => return local_error(&state, StatusCode::BAD_REQUEST, &message),
+        }
     };
     let permit = match state.semaphore.clone().acquire_owned().await {
         Ok(permit) => permit,
@@ -434,7 +519,9 @@ impl Observation {
             body.status.as_deref()
         };
         match terminal {
-            Some("response.completed" | "completed") => self.terminal = Terminal::Completed,
+            Some("response.completed" | "completed" | "message_stop") => {
+                self.terminal = Terminal::Completed
+            }
             Some(
                 "response.failed"
                 | "response.incomplete"

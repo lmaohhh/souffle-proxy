@@ -506,6 +506,7 @@ pub struct Target {
     pub responses_uri: http::Uri,
     pub compact_uri: http::Uri,
     pub input_tokens_uri: http::Uri,
+    pub messages_uri: http::Uri,
 }
 
 impl Target {
@@ -541,6 +542,7 @@ impl Target {
         let responses_uri = native_uri("responses")?;
         let compact_uri = native_uri("responses/compact")?;
         let input_tokens_uri = native_uri("responses/input_tokens")?;
+        let messages_uri = native_uri("messages")?;
         Ok(Self {
             base_url: upstream_url.to_string(),
             scheme,
@@ -550,6 +552,7 @@ impl Target {
             responses_uri,
             compact_uri,
             input_tokens_uri,
+            messages_uri,
         })
     }
 }

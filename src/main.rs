@@ -379,6 +379,12 @@ impl Preset {
             return Err(format!("preset '{name}' api_mode responses requires exactly one model, key_env and upstream base to preserve encrypted-reasoning affinity"));
         }
 
+        if api_mode == responses::ApiMode::Messages
+            && (models.len() != 1 || key_envs.len() != 1 || upstream_bases.len() != 1)
+        {
+            return Err(format!("preset '{name}' api_mode messages requires exactly one model, key_env and upstream base"));
+        }
+
         Ok(Preset {
             name: name.to_string(),
             api_mode,
@@ -872,6 +878,8 @@ fn log_startup_features(config: &Config) {
         config.session_filter.startup_label(),
         if config.api_mode == responses::ApiMode::Responses {
             " | chat-only guards bypassed for native Responses"
+        } else if config.api_mode == responses::ApiMode::Messages {
+            " | chat-only guards bypassed for native Messages"
         } else {
             ""
         }
@@ -1165,6 +1173,11 @@ static FINDER_REASONING: LazyLock<memchr::memmem::Finder<'static>> =
 #[inline]
 fn is_sse_done_line(line: &[u8]) -> bool {
     let trimmed = line.trim_ascii();
+    // OpenAI chat wire terminates with `data: [DONE]`. Anthropic's Messages wire has no
+    // sentinel; its terminal marker is the `message_stop` event name.
+    if trimmed == b"event: message_stop" {
+        return true;
+    }
     trimmed
         .strip_prefix(b"data:")
         .is_some_and(|d| d.trim_ascii() == b"[DONE]")
@@ -1894,6 +1907,14 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/responses/input_tokens",
             post(handle_chat_completions).options(handle_options),
         )
+        .route(
+            "/v1/messages",
+            post(handle_chat_completions).options(handle_options),
+        )
+        .route(
+            "/messages",
+            post(handle_chat_completions).options(handle_options),
+        )
         .fallback(handle_fallback)
         .with_state(state)
 }
@@ -2105,7 +2126,17 @@ async fn chat_completions_raw_path(
     let preset = state.slots[slot_idx].clone();
     if preset.config.api_mode != responses::ApiMode::ChatCompletions {
         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-        return make_error_response(StatusCode::BAD_REQUEST, "Selected preset uses Responses; send a native /v1/responses request instead of Chat Completions");
+        return make_error_response(
+            StatusCode::BAD_REQUEST,
+            match preset.config.api_mode {
+                responses::ApiMode::Messages => {
+                    "Selected preset uses Messages; send a native /v1/messages request instead of Chat Completions"
+                }
+                _ => {
+                    "Selected preset uses Responses; send a native /v1/responses request instead of Chat Completions"
+                }
+            },
+        );
     }
 
     for (k, v) in preset.config.inject_raw.iter() {
