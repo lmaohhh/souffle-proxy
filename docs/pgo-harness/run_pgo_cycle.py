@@ -30,6 +30,7 @@ import re
 import shutil
 import signal
 import shlex
+import ssl
 import subprocess
 import sys
 import time
@@ -461,7 +462,16 @@ def step1_build_instrumented():
     # overwrites it (audit fix 2026-10-15: the baseline copy used to happen in
     # step 7 and captured the INSTRUMENTED binary, not a usable baseline).
     pre_pgo_backup = os.path.join(ARTIFACT_DIR, "souffle_proxy_pre_pgo.exe")
-    if os.path.exists(PROXY_EXE):
+    if not os.path.exists(PROXY_EXE):
+        log("No existing release binary to preserve as a baseline.")
+    elif instrumented_sections(PROXY_EXE):
+        # An aborted cycle leaves its instrumented build here. Copying that as the
+        # "pre-PGO baseline" records a 2.5x-larger, profiling-instrumented binary as
+        # the reference point, which silently invalidates any later size or
+        # speed comparison against the final artifact.
+        log("Existing release binary is ALREADY instrumented (left by an aborted cycle); "
+            "refusing to preserve it as the pre-PGO baseline.")
+    else:
         shutil.copy2(PROXY_EXE, pre_pgo_backup)
         log(f"Preserved pre-PGO baseline binary: {pre_pgo_backup}")
     env = os.environ.copy()
@@ -488,38 +498,47 @@ def step1_build_instrumented():
     log("Instrumented build succeeded.")
 
 
+def dumpbin_path():
+    """Locate dumpbin (MSVC). None when unavailable."""
+    for root in (os.environ.get("ProgramFiles", r"C:\\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\\Program Files (x86)")):
+        for entry in glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC",
+                                            "Tools", "MSVC", "*", "bin", "Hostx64", "x64", "dumpbin.exe")):
+            return entry
+    return None
+
+
+def instrumented_sections(binary):
+    """LLVM profile sections present in `binary`, e.g. {'.lprfb', '.lprfc', '.lprfn'}.
+
+    On Windows/MSVC this is the reliable instrumentation evidence. Do NOT look for
+    __llvm_profile/__profc_ via `dumpbin /SYMBOLS`: those live in these sections and
+    are absent from the COFF symbol table, so that check rejects a correctly
+    instrumented binary (it did, once).
+    """
+    dumpbin = dumpbin_path()
+    if not dumpbin or not os.path.exists(binary):
+        return set()
+    out = subprocess.run([dumpbin, "/SUMMARY", binary], capture_output=True,
+                         text=True, errors="replace")
+    return set(re.findall(r"\.lprf[bcn]\b", (out.stdout or "") + (out.stderr or "")))
+
+
 def verify_instrumented_binary():
     """Fail loudly if the build did not actually get instrumented.
 
     A cycle whose "instrumented" binary has no profile runtime produces no
     .profraw at all, and the failure surfaces much later as a confusing merge
     error instead of here.
-
-    On Windows/MSVC the evidence is the LLVM profile sections the compiler emits:
-    .lprfb / .lprfc / .lprfn, listed by `dumpbin /SUMMARY`. Do NOT look for
-    __llvm_profile/__profc_ symbols via /SYMBOLS: those live in those sections and
-    are not in the COFF symbol table, so that check fails on a correctly
-    instrumented binary (it did, once).
     """
-    dumpbin = None
-    for root in (os.environ.get("ProgramFiles", r"C:\\Program Files"),
-                 os.environ.get("ProgramFiles(x86)", r"C:\\Program Files (x86)")):
-        for entry in glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC",
-                                            "Tools", "MSVC", "*", "bin", "Hostx64", "x64", "dumpbin.exe")):
-            dumpbin = entry
-    if not dumpbin:
+    if not dumpbin_path():
         log("dumpbin not found; skipping the instrumented-binary section check.")
         return
-    out = subprocess.run([dumpbin, "/SUMMARY", PROXY_EXE], capture_output=True,
-                         text=True, errors="replace")
-    listing = (out.stdout or "") + (out.stderr or "")
-    sections = set(re.findall(r"\.lprf[bcn]\b", listing))
+    sections = instrumented_sections(PROXY_EXE)
     if not sections:
         raise RuntimeError(
             "Instrumented build has no LLVM profile sections (.lprfb/.lprfc/.lprfn) -- "
-            "RUSTFLAGS did not reach rustc, so this cycle would train nothing. "
-            f"dumpbin reported: {listing[-400:]}"
-        )
+            "RUSTFLAGS did not reach rustc, so this cycle would train nothing.")
     log(f"Instrumented binary verified: profile sections {sorted(sections)} present.")
 
 
@@ -564,11 +583,19 @@ def wire_stats(timeout=5.0):
     array - a function that never ran has zero counts, not a missing record. With
     v0-mangled symbol names, name-based "was this exercised" checks are guesses.
     The mock's own request counter is not a guess.
+
+    Transport matters: the mock is an HTTP/2-only listener, and TLS whenever
+    MOCK_TLS=1. So the probe must be httpx with http2=True against the right
+    scheme. urllib here is a trap - HTTP/1.1 gets no reply at all (it hangs and
+    then times out), which looks like a dead mock rather than a wrong client.
     """
-    url = f"http://127.0.0.1:{UPSTREAM_PORT}/__pgo/stats"
+    import httpx
+    url = f"{UPSTREAM_SCHEME}://127.0.0.1:{UPSTREAM_PORT}/__pgo/stats"
     try:
-        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with httpx.Client(verify=False, http2=True, timeout=timeout, trust_env=False) as client:
+            response = client.get(url, extensions={"sni_hostname": "127.0.0.1"})
+            response.raise_for_status()
+            return response.json()
     except Exception as exc:
         raise RuntimeError(f"Mock wire-stats endpoint unreachable at {url}: {exc}")
 
