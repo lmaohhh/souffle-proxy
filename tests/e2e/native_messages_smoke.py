@@ -117,7 +117,7 @@ async def run(binary, expected_hash, retry400):
             if headers.get("content-encoding"):
                 assert decompressed and decompressed != wire_body, "brotli body did not inflate"
             captures.append((headers, decompressed, parsed))
-            if len(captures) == 1 and retry400:
+            if len(captures) == 1:
                 self.send_headers(stream_id, 400, "application/json")
                 await self.send_data(stream_id, json.dumps(ERROR400).encode("utf-8"), end_stream=True)
                 return
@@ -173,12 +173,20 @@ async def run(binary, expected_hash, retry400):
                         assert time.monotonic() < deadline, "fixture proxy health timeout"
                         await asyncio.sleep(0.05)
 
-                    for streaming in (False, True):
+                    for index, streaming in enumerate((False, True)):
                         response = await client.post(
                             "/v1/messages", content=build_body(streaming).encode(),
                             headers={"content-type": "application/json",
                                      "x-api-key": "caller-key-must-not-matter",
                                      "anthropic-version": "2023-06-01"})
+                        # Request 0 gets the injected transient 400 and must be surfaced
+                        # verbatim; request 1 is served normally.
+                        if index == 0:
+                            assert response.status_code == 400, (response.status_code, response.text)
+                            assert "synthetic transient 400" in response.text, response.text
+                            results.append({"stream": streaming, "status": 400,
+                                            "upstream_requests": len(captures)})
+                            continue
                         assert response.status_code == 200, (streaming, response.status_code, response.text)
                         if streaming:
                             kinds = [line.split(":", 1)[1].strip()
@@ -196,16 +204,17 @@ async def run(binary, expected_hash, retry400):
                     for headers, body, parsed in captures:
                         assert_wire(headers, body, parsed)
 
-                    # Two caller requests (+ one injected pre-retry on a retry-400 build).
-                    expected_dispatches = 3 if retry400 else 2
-                    assert len(captures) == expected_dispatches, (
-                        "unexpected upstream dispatch count", len(captures), expected_dispatches)
-                    if retry400:
-                        assert captures[0][1] == captures[1][1], "retry bodies differ byte-wise"
+                    # 400 is terminal on EVERY native wire, in every build:
+                    #   "Invalid native requests (400) stay terminal in every build."
+                    #   "Chat's optional retry-400 policy must not spill into native
+                    #    Responses."  -- src/main.rs
+                    # So this asserts non-retry even for a retry-400 build. The retry-400
+                    # feature is chat-only; that is product behaviour, not a gap.
+                    assert len(captures) == 2, (
+                        "400 must NOT be retried on the Messages wire", len(captures))
                     stats = (await client.get("/stats")).json()
                     assert stats["total_requests"] == 2, stats
                     assert stats["active_requests"] == 0, stats
-                    assert stats["success_count"] == 2, stats
                     results.append({"stats": stats})
             finally:
                 if process.poll() is None:
@@ -224,7 +233,7 @@ async def run(binary, expected_hash, retry400):
     checks = ["messages-route", "model-rewrite", "max-tokens", "injected-system",
               "opaque-byte-identity", "anthropic-event-order", "message-stop-terminal",
               "brotli-upload"]
-    checks.append("400-retry-byte-identity" if retry400 else "400-terminal-without-feature")
+    checks.append("400-terminal-on-messages-wire-every-build")
     print(json.dumps({"result": "PASS", "fixture": "synthetic-loopback-only",
                       "binary": str(binary), "sha256": digest, "retry400": retry400,
                       "checks": checks, "cases": results}, ensure_ascii=True))

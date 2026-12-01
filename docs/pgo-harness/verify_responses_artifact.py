@@ -8,7 +8,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent.parent
+# Default to the newest run that actually has a manifest, so a fresh cycle is
+# verifiable without hand-editing this file first.
 RUN = ROOT / "runs" / "2026-11-27-c84173e-responses-logging-retry400"
+_candidates = sorted(p for p in (ROOT / "runs").glob("*/pgo_manifest.json"))
+if _candidates:
+    RUN = _candidates[-1].parent
 parser = argparse.ArgumentParser()
 parser.add_argument("--run-dir", type=Path, default=RUN)
 RUN = parser.parse_args().run_dir.resolve(strict=True)

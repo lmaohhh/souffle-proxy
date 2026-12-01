@@ -671,8 +671,17 @@ async def run_pgo_workload(iterations=2):
             # state Pending, which is a wire-semantics question this phase is not the
             # place to pin. Total + drain invariants are real and hold on both wires.
             stats = (await client.get(f"http://127.0.0.1:{PROXY_PORT}/stats")).json()
-            assert stats["total_requests"] == total_tasks, stats
+            # NOT an equality: messages_retry_400 is retried by this CLIENT, so one
+            # task legitimately produces three inbound requests (400, 400, 200).
+            # Only the Responses phases retry inside the proxy, where one task is
+            # always exactly one inbound request.
+            retry_tasks = sum(rep for scen, _, _, rep, _ in plan
+                              if scen == "messages_retry_400") * iterations
+            assert stats["total_requests"] == total_tasks + retry_tasks * 2, (
+                "inbound request count should be tasks + 2 extra client retries "
+                "per retry-400 task", stats, total_tasks, retry_tasks)
             assert stats["active_requests"] == 0, stats
+            assert stats["error_count"] > 0, ("retry/error scenarios never failed?", stats)
             print("MESSAGES STATS VERIFIED: " + json.dumps(stats, sort_keys=True))
             artifact_dir = os.environ.get("SOUFFLE_PGO_ARTIFACT_DIR")
             if artifact_dir:

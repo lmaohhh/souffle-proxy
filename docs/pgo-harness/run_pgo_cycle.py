@@ -811,7 +811,14 @@ def step7_build_pgo_optimized(merged_file):
     # artifact backing; the count is now captured and recorded in the manifest.
     env["RUSTFLAGS"] = pgo_rustflags(merged_file)
 
-    cmd = [os.path.join(REPO_DIR, "scripts", "build.bat"), "build", "--release", "--locked"] + pgo_extra_cargo_args()
+    extra = pgo_extra_cargo_args()
+    trained_flags = os.environ.get("SOUFFLE_PGO_TRAINED_CARGO_ARGS")
+    if trained_flags is not None and shlex.split(trained_flags) != extra:
+        raise RuntimeError(
+            "Refusing to build: the profile was trained with cargo args "
+            f"{shlex.split(trained_flags)} but this build would use {extra}. "
+            "A feature-set change means the profile no longer describes this binary.")
+    cmd = [os.path.join(REPO_DIR, "scripts", "build.bat"), "build", "--release", "--locked"] + extra
     log(f"Executing: {' '.join(cmd)} with RUSTFLAGS={env['RUSTFLAGS']}")
     res = subprocess.run(cmd, cwd=REPO_DIR, env=env, capture_output=True, text=True, timeout=BUILD_TIMEOUT)
     build_log = (res.stdout or "") + (res.stderr or "")
@@ -822,16 +829,33 @@ def step7_build_pgo_optimized(merged_file):
         log(build_log[-4000:])
         raise RuntimeError("Final Cargo PGO build failed.")
 
-    warn_lines = [
+    # Two different things get called "profile-use warnings", and only ONE of them
+    # means the artifact is untrustworthy:
+    #
+    #   * "no profile data available for function ... up to 0 count discarded"
+    #     A function that simply never ran. Zero counts, nothing to apply, entirely
+    #     expected for cold/error-only code. Benign.
+    #   * "control flow change detected" / hash mismatch
+    #     The profile was recorded against DIFFERENT source or a different feature
+    #     set. This is the real "mismatched artifact" signal and must block staging.
+    #
+    # Treating the first as fatal trains you to bypass the check, which is exactly
+    # how a genuine mismatch gets shipped later.
+    all_warn = [
         ln for ln in build_log.splitlines()
         if "no profile data available" in ln or "control flow change detected" in ln
     ]
-    log(f"Profile-use warning audit: {len(warn_lines)} missing-function / CFG warnings (full log: {warn_file})")
-    for ln in warn_lines[:10]:
-        log(f"  {ln}")
+    cold = [ln for ln in all_warn if "up to 0 count discarded" in ln]
+    mismatch = [ln for ln in all_warn if ln not in cold]
+    log(f"Profile-use warning audit: {len(cold)} cold functions (0 counts, benign), "
+        f"{len(mismatch)} control-flow/mismatch warnings (fatal). Log: {warn_file}")
+    for ln in mismatch[:10]:
+        log(f"  MISMATCH {ln}")
 
-    if warn_lines:
-        raise RuntimeError("Profile-use warnings detected; refusing to stage a mismatched PGO artifact")
+    if mismatch:
+        raise RuntimeError(
+            f"Profile-use reports {len(mismatch)} control-flow/mismatch warning(s): the "
+            f"profile does not match this source/feature set. Refusing to stage it.")
     pgo_backup = os.path.join(TARGET_RELEASE_DIR, "souffle_proxy_pgo.exe")
     shutil.copy2(PROXY_EXE, pgo_backup)
     log(f"Preserved PGO release binary copy: {pgo_backup}")
@@ -848,14 +872,15 @@ def step7_build_pgo_optimized(merged_file):
     log(f"  Binary   : {PROXY_EXE}")
     log(f"  Size     : {size_bytes:,} bytes")
     log(f"  SHA-256  : {h}")
-    log(f"  Profile-use warnings: {len(warn_lines)}")
+    log(f"  Cold functions (benign): {len(cold)} | mismatches (fatal): {len(mismatch)}")
     log("=" * 70)
     return {
         "path": PROXY_EXE,
         "bytes": size_bytes,
         "sha256": h,
-        "rustflags": pgo_rustflags(),
-        "profile_use_warnings": len(warn_lines),
+        "rustflags": pgo_rustflags(merged_file),
+        "profile_use_cold_functions": len(cold),
+        "profile_use_mismatches": len(mismatch),
         "warnings_log": warn_file,
         "pre_pgo_baseline": os.path.join(ARTIFACT_DIR, "souffle_proxy_pre_pgo.exe"),
     }
