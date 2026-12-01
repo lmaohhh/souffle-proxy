@@ -26,6 +26,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import shlex
@@ -490,28 +491,36 @@ def step1_build_instrumented():
 def verify_instrumented_binary():
     """Fail loudly if the build did not actually get instrumented.
 
-    A PGO cycle whose "instrumented" binary has no profile runtime produces no
+    A cycle whose "instrumented" binary has no profile runtime produces no
     .profraw at all, and the failure surfaces much later as a confusing merge
-    error. The profile runtime is a static initializer, so it lands in .tls
-    (thread-local registration) - if neither section carries the telltale symbol
-    the build silently ignored RUSTFLAGS.
+    error instead of here.
+
+    On Windows/MSVC the evidence is the LLVM profile sections the compiler emits:
+    .lprfb / .lprfc / .lprfn, listed by `dumpbin /SUMMARY`. Do NOT look for
+    __llvm_profile/__profc_ symbols via /SYMBOLS: those live in those sections and
+    are not in the COFF symbol table, so that check fails on a correctly
+    instrumented binary (it did, once).
     """
     dumpbin = None
     for root in (os.environ.get("ProgramFiles", r"C:\\Program Files"),
                  os.environ.get("ProgramFiles(x86)", r"C:\\Program Files (x86)")):
-        for entry in glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC", "Tools", "MSVC", "*", "bin", "Hostx64", "x64", "dumpbin.exe")):
+        for entry in glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC",
+                                            "Tools", "MSVC", "*", "bin", "Hostx64", "x64", "dumpbin.exe")):
             dumpbin = entry
     if not dumpbin:
-        log("dumpbin not found; skipping the instrumented-binary symbol check.")
+        log("dumpbin not found; skipping the instrumented-binary section check.")
         return
-    out = subprocess.run([dumpbin, "/SYMBOLS", PROXY_EXE], capture_output=True, text=True, errors="replace")
-    symbols = out.stdout + out.stderr
-    if "__llvm_profile" not in symbols and "__profc_" not in symbols:
+    out = subprocess.run([dumpbin, "/SUMMARY", PROXY_EXE], capture_output=True,
+                         text=True, errors="replace")
+    listing = (out.stdout or "") + (out.stderr or "")
+    sections = set(re.findall(r"\.lprf[bcn]\b", listing))
+    if not sections:
         raise RuntimeError(
-            "Instrumented build produced no profile runtime symbols (__llvm_profile/__profc_) "
-            "-- RUSTFLAGS did not reach rustc, so this cycle would train nothing."
+            "Instrumented build has no LLVM profile sections (.lprfb/.lprfc/.lprfn) -- "
+            "RUSTFLAGS did not reach rustc, so this cycle would train nothing. "
+            f"dumpbin reported: {listing[-400:]}"
         )
-    log("Instrumented binary verified: profile runtime present.")
+    log(f"Instrumented binary verified: profile sections {sorted(sections)} present.")
 
 
 def wait_for_health(port, timeout=15.0, process=None):
