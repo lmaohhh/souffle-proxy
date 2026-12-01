@@ -187,7 +187,7 @@ async fn native_mounted_mixed_slots_route_responses_by_endpoint() {
         (
             "/v1/chat/completions",
             r#"{"model":"deepseek-sol","messages":[{"role":"user","content":"fixture"}]}"#,
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
         ),
         (
             "/v1/responses",
@@ -207,15 +207,15 @@ async fn native_mounted_mixed_slots_route_responses_by_endpoint() {
             .await
             .unwrap();
     }
-    assert_eq!(chat_calls.lock().unwrap().len(), 1);
+    assert_eq!(chat_calls.lock().unwrap().len(), 2);
     let native_calls = native_calls.lock().unwrap();
     assert_eq!(native_calls.len(), 4);
     for call in native_calls.iter() {
         let payload: Value = serde_json::from_slice(&call.body).unwrap();
         assert_eq!(payload["model"], "Souffle-6.1");
     }
-    assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 5);
-    assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+    assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 6);
+    assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
     assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
     assert_eq!(state.semaphore.available_permits(), 20);
 }

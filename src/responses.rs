@@ -363,10 +363,10 @@ pub(crate) async fn raw_path(
                     ),
                 );
             }
-            (None, _) => select_slot_index(&model, state.slots.len()),
+            (None, _) => select_slot_index(&state, &model, wanted),
         }
     } else {
-        select_slot_index(&model, state.slots.len())
+        select_slot_index(&state, &model, ApiMode::ChatCompletions)
     };
     let preset = state.slots[slot_index].clone();
     match preset.config.api_mode {

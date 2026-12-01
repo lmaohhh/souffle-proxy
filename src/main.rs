@@ -2039,14 +2039,32 @@ async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Re
     }
 }
 
-/// Select the slot index based on the client's requested model string.
-/// Returns 1 (slot 2) only for "deepseek-sol" when 2+ slots exist;
-/// everything else falls back to 0 (slot 1).
-fn select_slot_index(requested_model: &str, num_slots: usize) -> usize {
-    match requested_model {
-        "deepseek-sol" if num_slots > 1 => 1,
-        _ => 0,
+/// Select the slot index for a request on a given wire family.
+///
+/// Slots are partitioned by `api_mode`: a request may only be served by a preset that
+/// speaks its own wire, so a chat request can never land on a Messages preset (or vice
+/// versa). Within the eligible set the historical model preference is honoured
+/// ("deepseek-sol" → slot 2) so dual-chat deployments keep their routing; otherwise the
+/// first eligible slot wins. Falls back to slot 0 when nothing is eligible, letting the
+/// caller's mode guard explain the mismatch instead of silently substituting a model.
+fn select_slot_index_modes(
+    requested_model: &str,
+    modes: &[responses::ApiMode],
+    wanted: responses::ApiMode,
+) -> usize {
+    if requested_model == "deepseek-sol" && modes.get(1) == Some(&wanted) {
+        return 1;
     }
+    modes.iter().position(|mode| *mode == wanted).unwrap_or(0)
+}
+
+fn select_slot_index(
+    state: &AppState,
+    requested_model: &str,
+    wanted: responses::ApiMode,
+) -> usize {
+    let modes: Vec<responses::ApiMode> = state.slots.iter().map(|s| s.config.api_mode).collect();
+    select_slot_index_modes(requested_model, &modes, wanted)
 }
 
 /// Owned-RawValue chat-completions hot path.
@@ -2102,7 +2120,8 @@ async fn chat_completions_raw_path(
         })
         .unwrap_or_default();
 
-    let slot_idx = select_slot_index(&requested_model, state.slots.len());
+    let slot_idx =
+        select_slot_index(&state, &requested_model, responses::ApiMode::ChatCompletions);
     if slot_idx == 0
         && !requested_model.is_empty()
         && requested_model != "deepseek-souffle"
@@ -7874,23 +7893,48 @@ mod tests {
 
     #[test]
     fn slot_selection_routes_deepseek_sol_to_slot_2() {
-        assert_eq!(select_slot_index("deepseek-sol", 2), 1);
+        use responses::ApiMode::ChatCompletions;
+        let chat = [ChatCompletions, ChatCompletions];
+        assert_eq!(select_slot_index_modes("deepseek-sol", &chat, ChatCompletions), 1);
     }
 
     #[test]
     fn slot_selection_falls_back_on_unknown() {
         // Unknown id: slot 1 (index 0), even in dual mode.
-        assert_eq!(select_slot_index("gpt-4o", 2), 0);
+        use responses::ApiMode::ChatCompletions;
+        let chat = [ChatCompletions, ChatCompletions];
+        assert_eq!(select_slot_index_modes("gpt-4o", &chat, ChatCompletions), 0);
+    }
+
+    #[test]
+    fn slot_selection_never_crosses_wire_families() {
+        use responses::ApiMode::{ChatCompletions, Messages, Responses};
+        // Slot 1 chat, slot 2 messages: a chat request must NOT land on slot 2,
+        // even when it names deepseek-sol (the historical slot-2 preference).
+        let mixed = [ChatCompletions, Messages];
+        assert_eq!(select_slot_index_modes("deepseek-sol", &mixed, ChatCompletions), 0);
+        assert_eq!(select_slot_index_modes("anything", &mixed, ChatCompletions), 0);
+        assert_eq!(select_slot_index_modes("deepseek-sol", &mixed, Messages), 1);
+        // Dual chat keeps the historical routing intact.
+        let chat = [ChatCompletions, ChatCompletions];
+        assert_eq!(select_slot_index_modes("deepseek-sol", &chat, ChatCompletions), 1);
+        // No eligible slot: fall through to 0 so the caller's guard explains it.
+        let msgonly = [Messages];
+        assert_eq!(select_slot_index_modes("deepseek-sol", &msgonly, ChatCompletions), 0);
+        let resp = [Responses];
+        assert_eq!(select_slot_index_modes("x", &resp, ChatCompletions), 0);
     }
 
     #[test]
     fn slot_selection_single_mode() {
         // Any model (including deepseek-sol and unknown ids) routes to index 0
         // when only one slot exists.
-        assert_eq!(select_slot_index("deepseek-sol", 1), 0);
-        assert_eq!(select_slot_index("deepseek-souffle", 1), 0);
-        assert_eq!(select_slot_index("gpt-4o", 1), 0);
-        assert_eq!(select_slot_index("", 1), 0);
+        use responses::ApiMode::ChatCompletions;
+        let chat = [ChatCompletions];
+        assert_eq!(select_slot_index_modes("deepseek-sol", &chat, ChatCompletions), 0);
+        assert_eq!(select_slot_index_modes("deepseek-souffle", &chat, ChatCompletions), 0);
+        assert_eq!(select_slot_index_modes("gpt-4o", &chat, ChatCompletions), 0);
+        assert_eq!(select_slot_index_modes("", &chat, ChatCompletions), 0);
     }
 
     #[test]
