@@ -3367,6 +3367,10 @@ struct OutboundBody {
     is_brotli: bool,
 }
 
+fn can_patch_model_on_retry(native: bool, model_count: usize, max_retry: usize) -> bool {
+    !native && model_count > 1 && max_retry > 1
+}
+
 /// Successful Brotli makes the compressed outbound body self-sufficient for
 /// same-model retries. Only model rotation still needs the uncompressed JSON.
 fn release_uncompressed_replay(
@@ -3590,7 +3594,12 @@ async fn dispatch_upstream(
     // The serialized template and recorded span replace the RawValue map for
     // retry fallback; release the map and any spliced RawValue immediately.
     drop(payload);
-    let model_patch_possible = !options.operation.native() && preset.config.models.len() > 1;
+    let max_retry = preset.config.max_retry;
+    let model_patch_possible = can_patch_model_on_retry(
+        options.operation.native(),
+        preset.config.models.len(),
+        max_retry,
+    );
     if model_patch_possible && model_span.is_none() {
         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
         return make_text_response(
@@ -3618,11 +3627,9 @@ async fn dispatch_upstream(
     // Native Responses only retries explicit retryable HTTP statuses. A transport
     // failure after dispatch is ambiguous: the generation or hosted tools may
     // already have run, so those failures remain non-retryable on this path.
-    let max_retry = preset.config.max_retry;
-
     while attempt < max_retry {
         let t_dispatch = Instant::now();
-        if attempt > 0 && !options.operation.native() && preset.config.models.len() > 1 {
+        if attempt > 0 && model_patch_possible {
             let next_idx =
                 preset.model_index.fetch_add(1, Ordering::Relaxed) % preset.config.models.len();
             let next_model = &preset.config.models[next_idx];
@@ -7620,6 +7627,21 @@ mod tests {
     }
 
     #[test]
+    fn one_attempt_multi_model_disables_patching_and_releases_brotli_replay() {
+        let one_attempt = can_patch_model_on_retry(false, 2, 1);
+        assert!(!one_attempt);
+        let mut replay = Some(Bytes::from_static(b"uncompressed json"));
+        release_uncompressed_replay(&mut replay, true, one_attempt);
+        assert!(replay.is_none());
+
+        let retryable = can_patch_model_on_retry(false, 2, 2);
+        assert!(retryable);
+        let mut retry_replay = Some(Bytes::from_static(b"uncompressed json"));
+        release_uncompressed_replay(&mut retry_replay, true, retryable);
+        assert!(retry_replay.is_some());
+    }
+
+    #[test]
     fn replay_releases_uncompressed_bytes_only_when_no_future_model_patch() {
         for (is_brotli, model_patch_possible, retained) in [
             (true, false, false),
@@ -9282,6 +9304,45 @@ mod tests {
         let resp_tmo = handle_chat_completions(State(state_tmo), make_chat_req(false)).await;
         assert_eq!(resp_tmo.status(), StatusCode::OK);
         assert_eq!(attempts_tmo.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_attempt_multi_model_without_model_span_still_dispatches() {
+        let good_json = Bytes::from(
+            r#"{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+        );
+        let (addr, attempts, _, _) =
+            spawn_mock_h2_server(vec![MockUpstreamReply::BufferedJson(good_json)]).await;
+        let mut state = make_test_app_state(&format!("http://{addr}/v1"), false, 1);
+        let slot = Arc::get_mut(&mut state)
+            .unwrap()
+            .slots
+            .first_mut()
+            .unwrap();
+        let slot = Arc::get_mut(slot).unwrap();
+        let mut config = (*slot.config).clone();
+        config.models = vec!["model-a".to_string(), "model-b".to_string()];
+        config.models_raw = models_to_raw(&config.models).unwrap();
+        slot.config = Arc::new(config);
+
+        let permit = state.semaphore.clone().acquire_owned().await.unwrap();
+        let active_guard = ActiveRequestGuard::new(state.stats.clone());
+        let response = dispatch_upstream(
+            state.clone(),
+            state.slots[0].clone(),
+            UpstreamPayload::new(BTreeMap::new()),
+            0,
+            false,
+            "one-attempt-missing-span".to_string(),
+            Instant::now(),
+            permit,
+            active_guard,
+            responses::RequestOptions::default(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
