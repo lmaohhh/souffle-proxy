@@ -299,11 +299,14 @@ enum BodyStreamInner {
         stream: Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
         last_goaway: Arc<AtomicI64>,
     },
+    #[cfg(test)]
+    Test(std::vec::IntoIter<Result<Bytes, UpstreamError>>),
 }
 
 pub struct BodyStream {
     inner: BodyStreamInner,
     conn_id: u64,
+    content_length_hint: Option<usize>,
 }
 
 impl BodyStream {
@@ -311,6 +314,7 @@ impl BodyStream {
         Self {
             inner: BodyStreamInner::H2 { recv, last_goaway },
             conn_id,
+            content_length_hint: None,
         }
     }
 
@@ -325,7 +329,24 @@ impl BodyStream {
                 last_goaway,
             },
             conn_id,
+            content_length_hint: None,
         }
+    }
+
+    #[cfg(test)]
+    fn from_test_chunks(chunks: Vec<Bytes>) -> Self {
+        Self {
+            inner: BodyStreamInner::Test(
+                chunks.into_iter().map(Ok).collect::<Vec<_>>().into_iter(),
+            ),
+            conn_id: 0,
+            content_length_hint: None,
+        }
+    }
+
+    pub fn with_content_length_hint(mut self, hint: Option<usize>) -> Self {
+        self.content_length_hint = hint;
+        self
     }
 
     pub fn conn_id(&self) -> u64 {
@@ -346,23 +367,60 @@ impl BodyStream {
         mut self,
         max: usize,
     ) -> Result<(Bytes, bool), UpstreamError> {
-        let mut buf = bytes::BytesMut::with_capacity(max.min(8192));
-        let mut truncated = false;
-        while let Some(chunk_res) = futures_util::StreamExt::next(&mut self).await {
-            let chunk = chunk_res?;
-            let room = max.saturating_sub(buf.len());
+        let first = match futures_util::StreamExt::next(&mut self).await {
+            Some(chunk) => chunk?,
+            None => return Ok((Bytes::new(), false)),
+        };
+        if max == 0 {
+            return Ok((Bytes::new(), true));
+        }
+        if first.len() > max {
+            return Ok((first.slice(..max), true));
+        }
+
+        // Keep the first allocation untouched until a second chunk actually arrives.
+        // The hint affects only capacity, never the byte limit or truncation semantics.
+        let mut first = Some(first);
+        let mut aggregate: Option<bytes::BytesMut> = None;
+        loop {
+            let chunk = match futures_util::StreamExt::next(&mut self).await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(e)) => return Err(e),
+                None => {
+                    let body = match aggregate {
+                        Some(buf) => buf.freeze(),
+                        None => first.expect("first chunk remains until aggregation"),
+                    };
+                    return Ok((body, false));
+                }
+            };
+            let buffered_len = aggregate
+                .as_ref()
+                .map_or_else(|| first.as_ref().expect("first chunk").len(), |b| b.len());
+            let room = max.saturating_sub(buffered_len);
             if room == 0 {
-                truncated = true;
-                break;
+                let body = match aggregate {
+                    Some(buf) => buf.freeze(),
+                    None => first.expect("first chunk remains until aggregation"),
+                };
+                return Ok((body, true));
             }
+
+            if aggregate.is_none() {
+                let first_chunk = first.take().expect("first chunk remains until aggregation");
+                let capacity = self.content_length_hint.unwrap_or(8192).min(max);
+                let mut buf = bytes::BytesMut::with_capacity(capacity);
+                buf.extend_from_slice(&first_chunk);
+                aggregate = Some(buf);
+            }
+            let buf = aggregate.as_mut().expect("aggregate initialized");
             if chunk.len() > room {
                 buf.extend_from_slice(&chunk[..room]);
-                truncated = true;
-                break;
+                let body = aggregate.take().expect("aggregate initialized").freeze();
+                return Ok((body, true));
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok((buf.freeze(), truncated))
     }
 }
 
@@ -423,6 +481,8 @@ impl Stream for BodyStream {
                     Poll::Pending => Poll::Pending,
                 }
             }
+            #[cfg(test)]
+            BodyStreamInner::Test(chunks) => Poll::Ready(chunks.next()),
         }
     }
 }
@@ -1465,6 +1525,17 @@ impl UpstreamClient {
         }
     }
 
+    /// Handle cancellation of the outer response-header wait. Dropping that future
+    /// already drops an H3 attempt and its stream; closing the pooled QUIC connection
+    /// would also kill healthy siblings and could evict a replacement connection.
+    /// H2 retains the existing wedged-connection recovery behavior.
+    pub async fn invalidate_response_header_timeout(&self) {
+        match self {
+            Self::H2(c) => c.invalidate_connection().await,
+            Self::H3(_) => {}
+        }
+    }
+
     pub async fn invalidate_if_same(&self, conn_id: u64) {
         match self {
             Self::H2(c) => c.invalidate_if_same(conn_id).await,
@@ -1558,6 +1629,88 @@ pub fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Resul
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn buffered_body_one_chunk_retains_original_allocation_at_and_below_cap() {
+        for max in [9, 8] {
+            let original = Bytes::from_static(b"12345678");
+            let original_ptr = original.as_ptr();
+            let body = BodyStream::from_test_chunks(vec![original]);
+            let (body, truncated) = body.read_full_limited_checked(max).await.unwrap();
+            assert_eq!(body.as_ref(), b"12345678");
+            assert!(!truncated);
+            assert_eq!(
+                body.as_ptr(),
+                original_ptr,
+                "a complete one-chunk body must retain its original Bytes allocation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_body_oversized_single_chunk_is_truncated_without_copy() {
+        let original = Bytes::from_static(b"12345");
+        let original_ptr = original.as_ptr();
+        let body = BodyStream::from_test_chunks(vec![original]);
+        let (body, truncated) = body.read_full_limited_checked(4).await.unwrap();
+        assert_eq!(body.as_ref(), b"1234");
+        assert!(truncated);
+        assert_eq!(body.as_ptr(), original_ptr);
+    }
+
+    #[tokio::test]
+    async fn buffered_body_hint_controls_aggregate_allocation_and_clamps_to_max() {
+        for (hint, max, expected_capacity) in [
+            (None, 16_384, 8_192),
+            (None, 4_096, 4_096),
+            (Some(1_234), 16_384, 1_234),
+            (Some(50_000), 20_000, 20_000),
+        ] {
+            let body = BodyStream::from_test_chunks(vec![
+                Bytes::from_static(b"ab"),
+                Bytes::from_static(b"cd"),
+            ])
+            .with_content_length_hint(hint);
+            let (body, truncated) = body.read_full_limited_checked(max).await.unwrap();
+            assert_eq!(body.as_ref(), b"abcd");
+            assert!(!truncated);
+            let capacity = body.try_into_mut().unwrap().capacity();
+            assert_eq!(
+                capacity, expected_capacity,
+                "hint {hint:?} and max {max} selected the wrong aggregate allocation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_body_multi_chunk_exact_cap_and_false_length_preserve_bounds() {
+        let body = BodyStream::from_test_chunks(vec![
+            Bytes::from_static(b"ab"),
+            Bytes::from_static(b"cd"),
+        ])
+        .with_content_length_hint(Some(2));
+        let (body, truncated) = body.read_full_limited_checked(4).await.unwrap();
+        assert_eq!(body.as_ref(), b"abcd");
+        assert!(!truncated);
+
+        let body = BodyStream::from_test_chunks(vec![
+            Bytes::from_static(b"ab"),
+            Bytes::from_static(b"cd"),
+        ])
+        .with_content_length_hint(Some(1_000));
+        let (body, truncated) = body.read_full_limited_checked(3).await.unwrap();
+        assert_eq!(body.as_ref(), b"abc");
+        assert!(truncated);
+
+        let original = Bytes::from_static(b"full");
+        let original_ptr = original.as_ptr();
+        let body = BodyStream::from_test_chunks(vec![original, Bytes::from_static(b"extra")])
+            .with_content_length_hint(Some(9));
+        let (body, truncated) = body.read_full_limited_checked(4).await.unwrap();
+        assert_eq!(body.as_ref(), b"full");
+        assert!(truncated);
+        assert_eq!(body.as_ptr(), original_ptr);
+    }
 
     #[tokio::test]
     async fn test_configure_tcp_keepalive() {

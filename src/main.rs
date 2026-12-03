@@ -1974,6 +1974,15 @@ const ERROR_BODY_CAP: usize = 64 * 1024;
 /// A stalled upstream that already sent error headers must not hang the request.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn response_content_length_hint(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<usize>()
+        .ok()
+}
+
 async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let req_id = format!("{:08x}", fastrand::u32(..));
     let t_start = Instant::now();
@@ -3793,10 +3802,14 @@ async fn dispatch_upstream(
             match send_res {
                 Ok(Ok(response)) => {
                     let status = response.status.as_u16();
+                    let content_length_hint = response_content_length_hint(&response.headers);
                     if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
                         let err_preview = match tokio::time::timeout(
                             ERROR_BODY_TIMEOUT,
-                            response.body.read_full_limited(ERROR_BODY_CAP),
+                            response
+                                .body
+                                .with_content_length_hint(content_length_hint)
+                                .read_full_limited(ERROR_BODY_CAP),
                         )
                         .await
                         {
@@ -3829,7 +3842,7 @@ async fn dispatch_upstream(
                     return responses::forward(
                         response.status,
                         response.headers,
-                        response.body,
+                        response.body.with_content_length_hint(content_length_hint),
                         state.clone(),
                         preset.clone(),
                         options.operation,
@@ -3873,6 +3886,7 @@ async fn dispatch_upstream(
                 let conn_id = upstream_resp.conn_id;
                 let status = upstream_resp.status;
                 let status_u16 = status.as_u16();
+                let content_length_hint = response_content_length_hint(&upstream_resp.headers);
                 let header_latency = t_dispatch.elapsed().as_secs_f64();
 
                 // Retryable upstream statuses. Matches the Python shim's set:
@@ -3881,7 +3895,10 @@ async fn dispatch_upstream(
                 if is_retryable_upstream_status(status_u16) && attempt < max_retry - 1 {
                     let err_preview = match tokio::time::timeout(
                         ERROR_BODY_TIMEOUT,
-                        upstream_resp.body.read_full_limited(ERROR_BODY_CAP),
+                        upstream_resp
+                            .body
+                            .with_content_length_hint(content_length_hint)
+                            .read_full_limited(ERROR_BODY_CAP),
                     )
                     .await
                     {
@@ -3909,7 +3926,10 @@ async fn dispatch_upstream(
                 if status_u16 >= 400 {
                     let err_body = tokio::time::timeout(
                         ERROR_BODY_TIMEOUT,
-                        upstream_resp.body.read_full_limited(ERROR_BODY_CAP),
+                        upstream_resp
+                            .body
+                            .with_content_length_hint(content_length_hint)
+                            .read_full_limited(ERROR_BODY_CAP),
                     )
                     .await
                     .ok()
@@ -4286,6 +4306,7 @@ async fn dispatch_upstream(
                         preset.config.read_timeout,
                         upstream_resp
                             .body
+                            .with_content_length_hint(content_length_hint)
                             .read_full_limited_checked(preset.config.max_body_bytes),
                     )
                     .await
@@ -4589,10 +4610,10 @@ async fn dispatch_upstream(
                     ),
                     Some(&req_id),
                 );
-                // A response-header timeout means the pooled connection may be wedged while still
-                // reporting ready; drop it so the retry dials fresh (mirrors the
-                // Ok(Err) branch, which invalidates on transport failure).
-                preset.client.invalidate_connection().await;
+                // H2 retains wedged-connection recovery. For H3, cancellation already
+                // dropped only this attempt/stream; the healthy pool and any replacement
+                // connection must survive for siblings and the bounded retry.
+                preset.client.invalidate_response_header_timeout().await;
                 if attempt < max_retry - 1 {
                     let delay = retry_delay(attempt);
                     log(
@@ -6058,6 +6079,21 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
 
+    #[test]
+    fn response_content_length_hint_rejects_missing_and_invalid_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(response_content_length_hint(&headers), None);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
+        assert_eq!(response_content_length_hint(&headers), Some(4096));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("12x"));
+        assert_eq!(response_content_length_hint(&headers), None);
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(response_content_length_hint(&headers), None);
+    }
+
     fn sse_reasoning_delta(payload: &str) -> String {
         format!(
             "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":{}}}}}]}}\n\n",
@@ -6768,6 +6804,226 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
             .unwrap()
+    }
+
+    async fn spawn_h3_header_timeout_server(
+        bind_addr: std::net::SocketAddr,
+        tail_gate: Arc<Semaphore>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<quinn::Connection>>>,
+    ) {
+        let endpoint = quinn::Endpoint::server(
+            crate::upstream::tests::h3_server_config(),
+            bind_addr,
+        )
+        .unwrap();
+        let local_addr = endpoint.local_addr().unwrap();
+        let server_connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted_connections = server_connections.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let tail_gate = tail_gate.clone();
+                let accepted_connections = accepted_connections.clone();
+                tokio::spawn(async move {
+                    let conn = match incoming.await {
+                        Ok(conn) => conn,
+                        Err(_) => return,
+                    };
+                    accepted_connections.lock().unwrap().push(conn.clone());
+                    let mut h3_conn = match h3::server::Connection::new(
+                        h3_quinn::Connection::new(conn),
+                    )
+                    .await
+                    {
+                        Ok(conn) => conn,
+                        Err(_) => return,
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let tail_gate = tail_gate.clone();
+                        tokio::spawn(async move {
+                            if let Ok((req, mut stream)) = resolver.resolve_request().await {
+                                while let Ok(Some(_)) = stream.recv_data().await {}
+                                let path = req.uri().path().to_string();
+                                if path == "/v1/chat/completions" {
+                                    // Withhold this response head indefinitely. The client-side
+                                    // response-header timeout is the event under test.
+                                    std::future::pending::<()>().await;
+                                    return;
+                                }
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .body(())
+                                    .unwrap();
+                                if stream.send_response(resp).await.is_err() {
+                                    return;
+                                }
+                                if path == "/v1/sibling" {
+                                    let _ = stream
+                                        .send_data(Bytes::from_static(b"h3-part1"))
+                                        .await;
+                                    let _ = tail_gate.acquire().await;
+                                    let _ = stream
+                                        .send_data(Bytes::from_static(b"h3-part2"))
+                                        .await;
+                                } else {
+                                    let _ = stream.send_data(Bytes::from_static(b"h3-ok")).await;
+                                }
+                                let _ = stream.finish().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        (local_addr, handle, server_connections)
+    }
+
+    #[tokio::test]
+    async fn h3_server_close_fails_inflight_body_and_reconnects_on_live_listener() {
+        let tail_gate = Arc::new(Semaphore::new(0));
+        let (addr, srv, server_connections) = spawn_h3_header_timeout_server(
+            "127.0.0.1:0".parse().unwrap(),
+            tail_gate,
+        )
+        .await;
+        let base = format!("https://127.0.0.1:{}/v1", addr.port());
+        let client = UpstreamClient::H3(
+            H3Client::new(&base, Duration::from_secs(5), true).unwrap(),
+        );
+        let mk_req = |path: &str| {
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://127.0.0.1:{}{}", addr.port(), path))
+                .body(Bytes::from_static(b"{}"))
+                .unwrap()
+        };
+
+        let mut affected = client.send_stream(mk_req("/v1/sibling")).await.unwrap();
+        let closed_conn_id = affected.conn_id;
+        let first = futures_util::StreamExt::next(&mut affected.body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"h3-part1");
+        assert_eq!(server_connections.lock().unwrap().len(), 1);
+
+        // Close only the accepted QUIC connection. The endpoint stays alive and must
+        // accept the replacement connection for the next request.
+        server_connections.lock().unwrap()[0].close(0u32.into(), b"test transport close");
+        let transport_error = match tokio::time::timeout(
+            Duration::from_secs(5),
+            futures_util::StreamExt::next(&mut affected.body),
+        )
+        .await
+        {
+            Ok(Some(Err(e))) => e,
+            Ok(Some(Ok(chunk))) => panic!("body returned data after transport close: {chunk:?}"),
+            Ok(None) => panic!("body ended cleanly instead of reporting transport close"),
+            Err(_) => panic!("body did not observe the server-side transport close"),
+        };
+        assert!(transport_error.is_connection_closing(), "{transport_error}");
+
+        let reconnected = client.send_stream(mk_req("/v1/follow")).await.unwrap();
+        assert_ne!(reconnected.conn_id, closed_conn_id);
+        assert_eq!(
+            reconnected
+                .body
+                .read_full_limited(16)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"h3-ok"
+        );
+        assert_eq!(
+            server_connections.lock().unwrap().len(),
+            2,
+            "the same server listener must accept the replacement QUIC connection"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_response_header_timeout_preserves_sibling_and_connection_identity() {
+        let tail_gate = Arc::new(Semaphore::new(0));
+        let (addr, srv, _) = spawn_h3_header_timeout_server(
+            "127.0.0.1:0".parse().unwrap(),
+            tail_gate.clone(),
+        )
+        .await;
+        let base = format!("https://127.0.0.1:{}/v1", addr.port());
+        let client = UpstreamClient::H3(
+            H3Client::new(&base, Duration::from_secs(5), true).unwrap(),
+        );
+        let mk_req = |path: &str| {
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://127.0.0.1:{}{}", addr.port(), path))
+                .body(Bytes::from_static(b"{}"))
+                .unwrap()
+        };
+
+        let mut sibling = client.send_stream(mk_req("/v1/sibling")).await.unwrap();
+        let sibling_conn_id = sibling.conn_id;
+        let first = futures_util::StreamExt::next(&mut sibling.body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"h3-part1");
+
+        let mut state = make_test_app_state(&base, false, 1);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        let preset = Arc::get_mut(&mut state_mut.slots[0]).unwrap();
+        preset.client = client.clone();
+        Arc::get_mut(&mut preset.config).unwrap().read_timeout = Duration::from_millis(100);
+
+        let response = handle_chat_completions(State(state), make_chat_req(false)).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        tail_gate.add_permits(1);
+
+        let mut rest = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                futures_util::StreamExt::next(&mut sibling.body),
+            )
+            .await
+            {
+                Ok(Some(Ok(chunk))) => rest.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => {
+                    panic!("header timeout destroyed an H3 sibling response: {e}")
+                }
+                Ok(None) => break,
+                Err(_) => panic!("H3 sibling stalled after the header timeout"),
+            }
+        }
+        assert_eq!(rest.as_slice(), b"h3-part2");
+
+        let follow = client.send_stream(mk_req("/v1/follow")).await.unwrap();
+        assert_eq!(
+            follow.conn_id, sibling_conn_id,
+            "an isolated H3 header timeout must not evict the healthy connection"
+        );
+        assert_eq!(
+            follow.body.read_full_limited(16).await.unwrap().as_ref(),
+            b"h3-ok"
+        );
+
+        // Control: genuine connection-level invalidation still forces a reconnect.
+        client.invalidate_if_same(sibling_conn_id).await;
+        let reconnected = client.send_stream(mk_req("/v1/follow")).await.unwrap();
+        assert_ne!(reconnected.conn_id, sibling_conn_id);
+        assert_eq!(
+            reconnected
+                .body
+                .read_full_limited(16)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"h3-ok"
+        );
+        srv.abort();
     }
 
     #[tokio::test]
