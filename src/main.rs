@@ -4871,6 +4871,14 @@ fn extend_chat_sse_buffer(buffer: &mut BytesMut, bytes: &[u8]) {
     buffer.extend_from_slice(bytes);
 }
 
+const COALESCE_MAX_BYTES: usize = 32 * 1024;
+
+fn start_chat_coalescing(first: &Bytes, extra: &Bytes) -> BytesMut {
+    let mut buffer = BytesMut::with_capacity(first.len() + extra.len());
+    buffer.extend_from_slice(first);
+    buffer
+}
+
 #[cfg(test)]
 fn reset_chat_sse_test_observations() {
     CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.set(0));
@@ -5088,7 +5096,6 @@ fn stream_response(
 
         // Stream remaining chunks from upstream with single pinned idle timeout Sleep
         // and non-blocking burst chunk coalescing (0 extra copies for single ready frames).
-        const COALESCE_MAX_BYTES: usize = 32 * 1024;
         let read_timeout = preset_clone.config.read_timeout;
         let throttle_reset = read_timeout >= Duration::from_secs(2);
         let start_now = tokio::time::Instant::now();
@@ -5176,13 +5183,8 @@ fn stream_response(
                                         hit_during_drain = Some(hit);
                                         break;
                                     }
-                                    let buf = coalesced.get_or_insert_with(|| {
-                                        let mut b = BytesMut::with_capacity(
-                                            (buffered_len + extra.len()).min(COALESCE_MAX_BYTES),
-                                        );
-                                        b.extend_from_slice(&first);
-                                        b
-                                    });
+                                    let buf = coalesced
+                                        .get_or_insert_with(|| start_chat_coalescing(&first, &extra));
                                     buffered_len += extra.len();
                                     buf.extend_from_slice(&extra);
                                 }
@@ -9665,6 +9667,28 @@ mod tests {
             "the huge fragmented line must not recopy complete trailing frames"
         );
         assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn chat_coalescing_known_pair_does_not_regrow_over_32k() {
+        let first = Bytes::from(vec![b'a'; 20 * 1024]);
+        let extra = Bytes::from(vec![b'b'; 20 * 1024]);
+        let mut buffer = start_chat_coalescing(&first, &extra);
+        let initial_capacity = buffer.capacity();
+        buffer.extend_from_slice(&extra);
+        assert_eq!(
+            initial_capacity,
+            first.len() + extra.len(),
+            "the known first+extra pair must be reserved up front"
+        );
+        assert_eq!(
+            buffer.capacity(),
+            initial_capacity,
+            "appending the known extra frame must not immediately regrow the buffer"
+        );
+        assert_eq!(buffer.len(), first.len() + extra.len());
+        assert_eq!(&buffer[..first.len()], first.as_ref());
+        assert_eq!(&buffer[first.len()..], extra.as_ref());
     }
 
     #[tokio::test]
