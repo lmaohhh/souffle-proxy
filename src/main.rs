@@ -4861,6 +4861,8 @@ fn log_midstream_upstream_error(e: UpstreamError, req_id: &str) -> &'static str 
 #[cfg(test)]
 thread_local! {
     static CHAT_SSE_TEST_COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHAT_SSE_TEST_ERROR_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHAT_SSE_TEST_DONE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHAT_SSE_TEST_LINES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHAT_SSE_TEST_REPEAT_POSITIONS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -4882,6 +4884,8 @@ fn start_chat_coalescing(first: &Bytes, extra: &Bytes) -> BytesMut {
 #[cfg(test)]
 fn reset_chat_sse_test_observations() {
     CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.set(0));
+    CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.set(0));
+    CHAT_SSE_TEST_DONE_COUNT.with(|n| n.set(0));
     CHAT_SSE_TEST_LINES.with(|lines| lines.borrow_mut().clear());
     CHAT_SSE_TEST_REPEAT_POSITIONS.with(|positions| positions.borrow_mut().clear());
 }
@@ -4889,6 +4893,14 @@ fn reset_chat_sse_test_observations() {
 #[cfg(test)]
 fn chat_sse_test_copied_bytes() -> usize {
     CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.get())
+}
+
+#[cfg(test)]
+fn chat_sse_test_error_and_done_counts() -> (usize, usize) {
+    (
+        CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.get()),
+        CHAT_SSE_TEST_DONE_COUNT.with(|n| n.get()),
+    )
 }
 
 #[cfg(test)]
@@ -5003,9 +5015,13 @@ fn stream_response(
                     #[cfg(test)]
                     CHAT_SSE_TEST_LINES.with(|lines| lines.borrow_mut().push(line.to_vec()));
                     if chat_sse_line_has_error(line) {
+                        #[cfg(test)]
+                        CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.set(n.get() + 1));
                         shared_metrics.seen_error.store(true, Ordering::Relaxed);
                     }
                     if !*seen_done && is_sse_done_line(line) {
+                        #[cfg(test)]
+                        CHAT_SSE_TEST_DONE_COUNT.with(|n| n.set(n.get() + 1));
                         *seen_done = true;
                         shared_metrics.seen_done.store(true, Ordering::Relaxed);
                     } else if FINDER_USAGE.find(line).is_some() {
@@ -6243,39 +6259,56 @@ mod tests {
 
     #[tokio::test]
     async fn chat_sse_every_byte_split_preserves_wire_observations_and_copy_budget() {
-        let wire = Bytes::from(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"hé🦀\"}}]}
-\n
-\ndata: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"reasoning_tokens\":1}}
-\n
-\nevent: error
-\ndata: [DONE]
-\n
-\n",
-        );
-        let expected_lines: Vec<Vec<u8>> = wire
-            .split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| line.to_vec())
-            .collect();
-        for split_at in 1..wire.len() {
-            let first = Bytes::copy_from_slice(&wire[..split_at]);
-            let second = Bytes::copy_from_slice(&wire[split_at..]);
-            let (body, state) = collect_chat_sse_test_stream(vec![first, second], false).await;
-            assert_eq!(body, wire, "wire changed at byte split {split_at}");
-            assert_eq!(
-                chat_sse_test_lines(),
-                expected_lines,
-                "complete-line observation changed at byte split {split_at}"
-            );
+        for (label, delimiter) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let separator = format!("{delimiter}{delimiter}");
+            let frames = [
+                r#"data: {"choices":[{"delta":{"content":"hé🦀"}}]}"#,
+                r#"data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"reasoning_tokens":1}}"#,
+                "event: error",
+                "data: [DONE]",
+            ];
+            let wire = Bytes::from(format!("{}{separator}", frames.join(&separator)));
+            let expected_lines: Vec<Vec<u8>> = wire
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_vec())
+                .collect();
+            let crlf_boundary = (delimiter == "\r\n").then(|| {
+                wire.windows(2)
+                    .position(|window| window == b"\r\n")
+                    .unwrap()
+                    + 1
+            });
+            let mut exercised_crlf_boundary = crlf_boundary.is_none();
+            for split_at in 1..wire.len() {
+                exercised_crlf_boundary |= crlf_boundary == Some(split_at);
+                let first = Bytes::copy_from_slice(&wire[..split_at]);
+                let second = Bytes::copy_from_slice(&wire[split_at..]);
+                let (body, state) = collect_chat_sse_test_stream(vec![first, second], false).await;
+                assert_eq!(body, wire, "wire changed at {label} byte split {split_at}");
+                assert_eq!(
+                    chat_sse_test_lines(),
+                    expected_lines,
+                    "complete-line observation changed at {label} byte split {split_at}"
+                );
+                assert_eq!(
+                    chat_sse_test_error_and_done_counts(),
+                    (1, 1),
+                    "error/DONE handling changed at {label} byte split {split_at}"
+                );
+                assert!(
+                    chat_sse_test_copied_bytes() < wire.len(),
+                    "{label} split {split_at} copied every input byte instead of scanning complete input lines"
+                );
+                assert_eq!(state.stats.total_tokens_prompt.load(Ordering::Relaxed), 2);
+                assert_eq!(state.stats.total_tokens_completion.load(Ordering::Relaxed), 3);
+                assert_eq!(state.stats.total_tokens_reasoning.load(Ordering::Relaxed), 1);
+                assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+            }
             assert!(
-                chat_sse_test_copied_bytes() < wire.len(),
-                "split {split_at} copied every input byte instead of scanning complete input lines"
+                exercised_crlf_boundary,
+                "the exhaustive split run must include the byte between CR and LF"
             );
-            assert_eq!(state.stats.total_tokens_prompt.load(Ordering::Relaxed), 2);
-            assert_eq!(state.stats.total_tokens_completion.load(Ordering::Relaxed), 3);
-            assert_eq!(state.stats.total_tokens_reasoning.load(Ordering::Relaxed), 1);
-            assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -6284,34 +6317,60 @@ mod tests {
         let first_complete = br#"data: {"choices":[{"delta":{"content":"first"}}]}"#;
         let first_tail = br#"data: {"choices":[{"delta":{"content":"sec"#;
         let second_suffix = br#"ond"}}]}"#;
-        let first = [first_complete.as_slice(), b"\n\n", first_tail].concat();
-        let second = [second_suffix.as_slice(), b"\n\ndata: [DONE]\n\n"].concat();
-        let wire = [first.clone(), second.clone()].concat();
-        let expected_lines: Vec<Vec<u8>> = wire
-            .split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| line.to_vec())
-            .collect();
-        let second_newline = memchr::memchr(b'\n', &second).unwrap();
-        let done_newline = memchr::memmem::find(&second, b"data: [DONE]").unwrap()
-            + b"data: [DONE]".len();
-        let (body, _) = collect_chat_sse_test_stream(
-            vec![Bytes::from(first), Bytes::from(second)],
-            true,
-        )
-        .await;
-        assert_eq!(body.as_ref(), wire.as_slice());
-        assert_eq!(chat_sse_test_lines(), expected_lines);
-        assert_eq!(
-            chat_sse_test_repeat_positions(),
-            vec![first_tail.len() + second_newline, first_tail.len() + done_newline],
-            "repeat observation must retain buffered-line offsets and skip the pre-fed prefix"
-        );
-        assert_eq!(
-            chat_sse_test_copied_bytes(),
-            first_tail.len() + second_newline + 1,
-            "a fragment may copy only its old tail and the bytes through its completing newline"
-        );
+        for (label, delimiter) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let separator = format!("{delimiter}{delimiter}");
+            let first = [first_complete.as_slice(), separator.as_bytes(), first_tail].concat();
+            let second = [
+                second_suffix.as_slice(),
+                separator.as_bytes(),
+                b"data: [DONE]".as_slice(),
+                separator.as_bytes(),
+            ]
+            .concat();
+            let wire = [first.clone(), second.clone()].concat();
+            let expected_lines: Vec<Vec<u8>> = wire
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_vec())
+                .collect();
+            let second_newline = memchr::memchr(b'\n', &second).unwrap();
+            let done_newline = memchr::memmem::find(&second, b"data: [DONE]").unwrap()
+                + b"data: [DONE]".len()
+                + delimiter.len()
+                - 1;
+            let mut expected_repeat_positions =
+                vec![first_tail.len() + second_newline, first_tail.len() + done_newline];
+            if delimiter == "\r\n" {
+                expected_repeat_positions.insert(1, first_tail.len() + second_newline + 2);
+                expected_repeat_positions.push(first_tail.len() + done_newline + 2);
+            }
+            let (body, _) = collect_chat_sse_test_stream(
+                vec![Bytes::from(first), Bytes::from(second)],
+                true,
+            )
+            .await;
+            assert_eq!(body.as_ref(), wire.as_slice(), "wire changed for {label}");
+            assert_eq!(
+                chat_sse_test_lines(),
+                expected_lines,
+                "ordered observations changed for {label}"
+            );
+            assert_eq!(
+                chat_sse_test_error_and_done_counts(),
+                (0, 1),
+                "DONE handling changed for {label}"
+            );
+            assert_eq!(
+                chat_sse_test_repeat_positions(),
+                expected_repeat_positions,
+                "repeat observation must retain buffered-line offsets and skip the pre-fed {label} prefix"
+            );
+            assert_eq!(
+                chat_sse_test_copied_bytes(),
+                first_tail.len() + second_newline + 1,
+                "a {label} fragment may copy only its old tail and the bytes through its completing newline"
+            );
+        }
     }
 
     #[test]
