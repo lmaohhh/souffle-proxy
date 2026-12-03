@@ -6809,21 +6809,29 @@ mod tests {
     async fn spawn_h3_header_timeout_server(
         bind_addr: std::net::SocketAddr,
         tail_gate: Arc<Semaphore>,
-    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<quinn::Connection>>>,
+    ) {
         let endpoint = quinn::Endpoint::server(
             crate::upstream::tests::h3_server_config(),
             bind_addr,
         )
         .unwrap();
         let local_addr = endpoint.local_addr().unwrap();
+        let server_connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted_connections = server_connections.clone();
         let handle = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let tail_gate = tail_gate.clone();
+                let accepted_connections = accepted_connections.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.await {
                         Ok(conn) => conn,
                         Err(_) => return,
                     };
+                    accepted_connections.lock().unwrap().push(conn.clone());
                     let mut h3_conn = match h3::server::Connection::new(
                         h3_quinn::Connection::new(conn),
                     )
@@ -6869,13 +6877,77 @@ mod tests {
                 });
             }
         });
-        (local_addr, handle)
+        (local_addr, handle, server_connections)
+    }
+
+    #[tokio::test]
+    async fn h3_server_close_fails_inflight_body_and_reconnects_on_live_listener() {
+        let tail_gate = Arc::new(Semaphore::new(0));
+        let (addr, srv, server_connections) = spawn_h3_header_timeout_server(
+            "127.0.0.1:0".parse().unwrap(),
+            tail_gate,
+        )
+        .await;
+        let base = format!("https://127.0.0.1:{}/v1", addr.port());
+        let client = UpstreamClient::H3(
+            H3Client::new(&base, Duration::from_secs(5), true).unwrap(),
+        );
+        let mk_req = |path: &str| {
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://127.0.0.1:{}{}", addr.port(), path))
+                .body(Bytes::from_static(b"{}"))
+                .unwrap()
+        };
+
+        let mut affected = client.send_stream(mk_req("/v1/sibling")).await.unwrap();
+        let closed_conn_id = affected.conn_id;
+        let first = futures_util::StreamExt::next(&mut affected.body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"h3-part1");
+        assert_eq!(server_connections.lock().unwrap().len(), 1);
+
+        // Close only the accepted QUIC connection. The endpoint stays alive and must
+        // accept the replacement connection for the next request.
+        server_connections.lock().unwrap()[0].close(0u32.into(), b"test transport close");
+        let transport_error = match tokio::time::timeout(
+            Duration::from_secs(5),
+            futures_util::StreamExt::next(&mut affected.body),
+        )
+        .await
+        {
+            Ok(Some(Err(e))) => e,
+            Ok(Some(Ok(chunk))) => panic!("body returned data after transport close: {chunk:?}"),
+            Ok(None) => panic!("body ended cleanly instead of reporting transport close"),
+            Err(_) => panic!("body did not observe the server-side transport close"),
+        };
+        assert!(transport_error.is_connection_closing(), "{transport_error}");
+
+        let reconnected = client.send_stream(mk_req("/v1/follow")).await.unwrap();
+        assert_ne!(reconnected.conn_id, closed_conn_id);
+        assert_eq!(
+            reconnected
+                .body
+                .read_full_limited(16)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"h3-ok"
+        );
+        assert_eq!(
+            server_connections.lock().unwrap().len(),
+            2,
+            "the same server listener must accept the replacement QUIC connection"
+        );
+        srv.abort();
     }
 
     #[tokio::test]
     async fn h3_response_header_timeout_preserves_sibling_and_connection_identity() {
         let tail_gate = Arc::new(Semaphore::new(0));
-        let (addr, srv) = spawn_h3_header_timeout_server(
+        let (addr, srv, _) = spawn_h3_header_timeout_server(
             "127.0.0.1:0".parse().unwrap(),
             tail_gate.clone(),
         )
