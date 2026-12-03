@@ -589,6 +589,10 @@ struct Observation {
     cached: u64,
     buffer: BytesMut,
     data: Vec<u8>,
+    #[cfg(test)]
+    copied_line_bytes: usize,
+    #[cfg(test)]
+    copied_data_bytes: usize,
     malformed: bool,
     skip_lf: bool,
 }
@@ -645,6 +649,43 @@ impl Observation {
         generated_delta
     }
 
+    fn complete_line(&mut self, line: &[u8], terminator: u8, limit: usize) -> bool {
+        if self.skip_lf && line.is_empty() && terminator == b'\n' {
+            self.skip_lf = false;
+            return false;
+        }
+        self.skip_lf = terminator == b'\r';
+        if line.is_empty() {
+            if self.data.is_empty() {
+                return false;
+            }
+            let generated_delta = match serde_json::from_slice::<Metadata>(&self.data) {
+                Ok(value) => self.value(&value, true),
+                Err(_) => false,
+            };
+            // Metadata owns everything it needs; retain the event allocation after use.
+            self.data.clear();
+            return generated_delta;
+        }
+        if let Some(data) = line.strip_prefix(b"data:") {
+            let data = data.strip_prefix(b" ").unwrap_or(data);
+            if self.data.len().saturating_add(data.len()).saturating_add(1) > limit {
+                self.malformed = true;
+                self.data.clear();
+                return false;
+            }
+            if !self.data.is_empty() {
+                self.data.push(b'\n');
+            }
+            #[cfg(test)]
+            {
+                self.copied_data_bytes += data.len();
+            }
+            self.data.extend_from_slice(data);
+        }
+        false
+    }
+
     fn feed(&mut self, mut chunk: &[u8], limit: usize) -> bool {
         if self.malformed {
             return false;
@@ -654,12 +695,35 @@ impl Observation {
             // Bound unfinished lines and event data, not transport chunks:
             // one H2/H3 read can contain arbitrarily many complete events.
             let end = memchr::memchr2(b'\n', b'\r', chunk);
+            if self.buffer.is_empty() {
+                if let Some(end) = end {
+                    let len = end + 1;
+                    if len > limit {
+                        self.malformed = true;
+                        self.data.clear();
+                        return generated_delta;
+                    }
+                    generated_delta |= self.complete_line(&chunk[..end], chunk[end], limit);
+                    chunk = &chunk[len..];
+                    if self.malformed {
+                        return generated_delta;
+                    }
+                    continue;
+                }
+            }
+
+            // Only an unfinished line needs an owned buffer. Complete lines above
+            // are borrowed synchronously from the transport chunk.
             let len = end.map_or(chunk.len(), |end| end + 1);
             if self.buffer.len().saturating_add(len) > limit {
                 self.malformed = true;
                 self.buffer.clear();
                 self.data.clear();
                 return generated_delta;
+            }
+            #[cfg(test)]
+            {
+                self.copied_line_bytes += len;
             }
             self.buffer.extend_from_slice(&chunk[..len]);
             chunk = &chunk[len..];
@@ -668,30 +732,9 @@ impl Observation {
             }
             let line = self.buffer.split_to(self.buffer.len());
             let terminator = line[line.len() - 1];
-            let line = &line[..line.len() - 1];
-            if self.skip_lf && line.is_empty() && terminator == b'\n' {
-                self.skip_lf = false;
-                continue;
-            }
-            self.skip_lf = terminator == b'\r';
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    let data = std::mem::take(&mut self.data);
-                    if let Ok(value) = serde_json::from_slice::<Metadata>(&data) {
-                        generated_delta |= self.value(&value, true);
-                    }
-                }
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                let data = data.strip_prefix(b" ").unwrap_or(data);
-                if self.data.len().saturating_add(data.len()).saturating_add(1) > limit {
-                    self.malformed = true;
-                    self.data.clear();
-                    return generated_delta;
-                }
-                if !self.data.is_empty() {
-                    self.data.push(b'\n');
-                }
-                self.data.extend_from_slice(data);
+            generated_delta |= self.complete_line(&line[..line.len() - 1], terminator, limit);
+            if self.malformed {
+                return generated_delta;
             }
         }
         generated_delta
@@ -1298,6 +1341,72 @@ mod tests {
                 assert_eq!(uri.path(), expected);
                 assert_eq!(uri.query(), Some("fixture=1"));
                 assert_eq!(uri.host(), Some("example.test"));
+            }
+        }
+    }
+
+    #[test]
+    fn native_sse_complete_lines_do_not_copy_transport_bytes() {
+        let first = br#"{"type":"response.output_text.delta","#;
+        let second = br#""delta":"token"}"#;
+        for ending in ["\n", "\r", "\r\n"] {
+            let event = format!(
+                "data: {}{ending}data: {}{ending}{ending}",
+                std::str::from_utf8(first).unwrap(),
+                std::str::from_utf8(second).unwrap(),
+            );
+            let mut observation = Observation::default();
+            assert!(observation.feed(event.as_bytes(), 4096));
+            assert_eq!(
+                observation.copied_line_bytes, 0,
+                "complete {ending:?} lines must be observed directly from the input chunk"
+            );
+            assert_eq!(observation.copied_data_bytes, first.len() + second.len());
+            assert!(!observation.malformed);
+        }
+    }
+
+    #[test]
+    fn native_sse_event_data_allocation_is_reused_after_synchronous_metadata_use() {
+        let delta = br#"{"type":"response.output_text.delta","delta":"token","opaque":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"#;
+        let completed = br#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        for ending in ["\n", "\r", "\r\n"] {
+            let first = format!("data: {}{ending}{ending}", std::str::from_utf8(delta).unwrap());
+            let second = format!(
+                "data: {}{ending}{ending}",
+                std::str::from_utf8(completed).unwrap()
+            );
+            let mut observation = Observation::default();
+            assert!(observation.feed(first.as_bytes(), 4096));
+            let capacity = observation.data.capacity();
+            let pointer = observation.data.as_ptr();
+            assert!(capacity >= delta.len());
+            assert!(observation.data.is_empty());
+            assert!(!observation.feed(second.as_bytes(), 4096));
+            assert_eq!(observation.terminal, Terminal::Completed);
+            assert_eq!(observation.data.capacity(), capacity);
+            assert_eq!(observation.data.as_ptr(), pointer);
+            assert!(observation.data.is_empty());
+            assert_eq!(observation.copied_data_bytes, delta.len() + completed.len());
+        }
+    }
+
+    #[test]
+    fn native_sse_every_two_chunk_split_preserves_multiline_events() {
+        for ending in ["\n", "\r", "\r\n"] {
+            let source = format!(
+                "data: {{\"type\":\"response.output_text.delta\",{ending}data: \"delta\":\"token\"}}{ending}{ending}data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":9,\"output_tokens\":2}}}}}}{ending}{ending}"
+            );
+            for split in 0..=source.len() {
+                let mut observation = Observation::default();
+                let generated = observation.feed(&source.as_bytes()[..split], 4096);
+                let generated = observation.feed(&source.as_bytes()[split..], 4096) || generated;
+                assert!(generated, "ending {ending:?}, split {split}");
+                assert_eq!(observation.terminal, Terminal::Completed);
+                assert_eq!(observation.usage.as_ref().unwrap().prompt_tokens, Some(9));
+                assert!(!observation.malformed, "ending {ending:?}, split {split}");
+                assert!(observation.buffer.is_empty());
+                assert!(observation.data.is_empty());
             }
         }
     }
