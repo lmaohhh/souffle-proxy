@@ -2684,6 +2684,50 @@ fn plan_messages_splice(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static FOLD_TEST_OWNED_ELEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOLD_TEST_OUTPUT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+trait FoldTestElement {
+    fn owned_element_count(&self) -> usize;
+}
+
+#[cfg(test)]
+impl FoldTestElement for Box<RawValue> {
+    fn owned_element_count(&self) -> usize {
+        1
+    }
+}
+
+#[cfg(test)]
+impl FoldTestElement for &RawValue {
+    fn owned_element_count(&self) -> usize {
+        0
+    }
+}
+
+#[cfg(test)]
+fn note_fold_test_element<T: FoldTestElement>(slot: &T) {
+    FOLD_TEST_OWNED_ELEMENTS.with(|n| n.set(n.get() + slot.owned_element_count()));
+}
+
+#[cfg(test)]
+fn reset_fold_test_costs() {
+    FOLD_TEST_OWNED_ELEMENTS.with(|n| n.set(0));
+    FOLD_TEST_OUTPUT_STARTS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+fn fold_test_costs() -> (usize, usize) {
+    (
+        FOLD_TEST_OWNED_ELEMENTS.with(|n| n.get()),
+        FOLD_TEST_OUTPUT_STARTS.with(|n| n.get()),
+    )
+}
+
 /// In-Content CoT Folding (`souffle_pout`):
 /// Folds `reasoning_content` (or `reasoning`) into `content` as `<think>\n...\n</think>\n\n`
 /// for assistant messages, while preserving user messages, non-assistant turns, and multi-modal text parts.
@@ -2698,31 +2742,48 @@ fn fold_in_content_cot(msgs_raw: &str) -> Option<Box<RawValue>> {
         return None;
     }
 
-    // 2. Borrow message elements as RawValue slices; only scan matching elements
-    let raw_msgs: Vec<Box<RawValue>> = serde_json::from_str(msgs_raw).ok()?;
-    let mut modified = false;
+    // 2. Borrow message elements as RawValue slices; only scan matching elements.
+    let raw_msgs: Vec<&RawValue> = serde_json::from_str(msgs_raw).ok()?;
 
-    // 3. Rebuild the array once: folded elements are spliced, the rest copied verbatim
-    let mut out = String::with_capacity(msgs_raw.len() + 1024);
-    out.push('[');
+    // 3. Allocate output only when the first element actually folds. Until then,
+    // every input element remains borrowed and a no-op returns without an output copy.
+    let mut out: Option<String> = None;
     for (i, slot) in raw_msgs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+        #[cfg(test)]
+        note_fold_test_element(slot);
         match fold_one_message(slot.get()) {
             Some(elem) => {
-                out.push_str(&elem);
-                modified = true;
+                let output = out.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    FOLD_TEST_OUTPUT_STARTS.with(|n| n.set(n.get() + 1));
+                    let mut output = String::with_capacity(msgs_raw.len() + 1024);
+                    output.push('[');
+                    for (previous_i, previous) in raw_msgs[..i].iter().enumerate() {
+                        if previous_i > 0 {
+                            output.push(',');
+                        }
+                        output.push_str(previous.get());
+                    }
+                    output
+                });
+                if i > 0 {
+                    output.push(',');
+                }
+                output.push_str(&elem);
             }
-            None => out.push_str(slot.get()),
+            None => {
+                if let Some(output) = out.as_mut() {
+                    if i > 0 {
+                        output.push(',');
+                    }
+                    output.push_str(slot.get());
+                }
+            }
         }
     }
+
+    let mut out = out?;
     out.push(']');
-
-    if !modified {
-        return None;
-    }
-
     RawValue::from_string(out).ok()
 }
 
@@ -7963,6 +8024,37 @@ mod tests {
             "<think>\nThe user is asking about physics of light scattering.\n</think>\n\nRayleigh scattering causes the blue color."
         );
         assert_eq!(parsed[1]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn test_souffle_pout_noop_has_no_owned_elements_or_output_allocation() {
+        let raw = concat!(
+            r#"[{"role":"user","content":"verbatim \u0041"},"#,
+            r#"{"role":"assistant","content":"done","reasoning_content":""}]"#,
+        );
+        reset_fold_test_costs();
+        assert!(fold_in_content_cot(raw).is_none());
+        assert_eq!(
+            fold_test_costs(),
+            (0, 0),
+            "a no-op must not own each element or start a whole-array output"
+        );
+    }
+
+    #[test]
+    fn test_souffle_pout_fold_borrows_elements_and_starts_output_once() {
+        let raw = concat!(
+            r#"[{"role":"user","content":"verbatim \u0041"},"#,
+            r#"{"role":"assistant","content":"answer","reasoning_content":"think"}]"#,
+        );
+        reset_fold_test_costs();
+        let folded = fold_in_content_cot(raw).expect("assistant turn should fold");
+        assert!(folded.get().contains(r#"{"role":"user","content":"verbatim \u0041"}"#));
+        assert_eq!(
+            fold_test_costs(),
+            (0, 1),
+            "folding should borrow input elements and allocate output only after the first fold"
+        );
     }
 
     #[test]
