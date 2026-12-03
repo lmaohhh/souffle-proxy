@@ -18,6 +18,7 @@ use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -2452,90 +2453,43 @@ fn scan_json_value_end(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Byte span `[start, end)` of a top-level object member's value.
-/// Only depth-1 members are examined, so nested `"model"` keys can't match.
-fn find_top_level_value_span(bytes: &[u8], key: &str) -> Option<(usize, usize)> {
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    loop {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b'"') {
-            return None;
-        }
-        let key_start = i;
-        let key_end = scan_json_string_end(bytes, i)?;
-        let raw_key = &bytes[key_start + 1..key_end - 1];
-        let key_matches = raw_key == key.as_bytes()
-            || (raw_key.contains(&b'\\')
-                && std::str::from_utf8(&bytes[key_start..key_end])
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<String>(s).ok())
-                    .is_some_and(|s| s == key));
-        i = key_end;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let value_start = i;
-        let value_end = scan_json_value_end(bytes, i)?;
-        if key_matches {
-            return Some((value_start, value_end));
-        }
-        i = value_end;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b',') {
-            return None;
-        }
-        i += 1;
-    }
-}
-
 /// Outcome of swapping the top-level `"model"` literal in a serialized body.
 enum ModelPatch {
     /// The body already carries this exact literal: nothing to rewrite.
     Unchanged,
     /// Body rebuilt with the new literal.
     Replaced(Bytes),
-    /// `model` not found (or malformed body): caller must re-serialize.
+    /// No usable recorded span: caller must return an internal error.
     NotFound,
 }
 
-/// Swap the top-level `"model"` value span inside an already-serialized body.
+/// Swap the recorded top-level `"model"` value span in a serialized body.
 ///
-/// Byte-identical to re-serializing the whole payload map: top-level keys are
-/// emitted in `BTreeMap` order and the model value is a pre-serialized raw
-/// literal, so a model rotation can only move that one span. One memcpy beats
-/// re-serializing (and re-brotli'ing) multi-MB JSON while a permit is held.
-fn patch_serialized_model(body: &Bytes, model_raw: &str) -> ModelPatch {
-    let Some((value_start, value_end)) = find_top_level_value_span(body, "model") else {
+/// Serialization records this exact span for both ordinary and spliced payloads,
+/// so retry rotation never rescans JSON. The end is updated after every literal
+/// length change. A missing or stale span returns `NotFound` rather than panicking.
+fn patch_serialized_model(
+    body: &Bytes,
+    model_span: &mut Option<Range<usize>>,
+    model_raw: &str,
+) -> ModelPatch {
+    let Some(span) = model_span.as_ref() else {
         return ModelPatch::NotFound;
     };
-    let current = &body[value_start..value_end];
+    let Some(current) = body.as_ref().get(span.clone()) else {
+        return ModelPatch::NotFound;
+    };
     let new_literal = model_raw.as_bytes();
     if current == new_literal {
         return ModelPatch::Unchanged;
     }
+    let value_start = span.start;
+    let value_end = span.end;
     let mut out = BytesMut::with_capacity(body.len() - current.len() + new_literal.len());
     out.extend_from_slice(&body[..value_start]);
     out.extend_from_slice(new_literal);
     out.extend_from_slice(&body[value_end..]);
+    *model_span = Some(value_start..value_start + new_literal.len());
     ModelPatch::Replaced(out.freeze())
 }
 
@@ -3318,39 +3272,44 @@ impl UpstreamPayload {
         }
     }
 
-    /// Serialize payload directly into the pre-allocated buffer without reallocations.
-    fn serialize_into(&self, buf: &mut Vec<u8>) -> Result<(), serde_json::Error> {
-        let Some(messages) = &self.spliced_messages else {
-            return serde_json::to_writer(buf, &self.map);
-        };
-        // Hand-emit so `messages` keeps the exact slot serde_json would give it
-        // in BTreeMap order (byte-identical output) while its array is written
-        // from ranges rather than a materialized String.
+    /// Serialize into the pre-allocated buffer and record the emitted model-value span.
+    fn serialize_into(&self, buf: &mut Vec<u8>) -> Result<Option<Range<usize>>, serde_json::Error> {
+        // Hand-emit both ordinary and spliced payloads in BTreeMap order. Raw
+        // values stay verbatim, and `messages` retains its exact serde_json slot.
         buf.push(b'{');
         let mut first = true;
-        let mut messages_done = false;
+        let mut model_span = None;
+        let mut messages_done = self.spliced_messages.is_none();
         for (k, v) in &self.map {
-            if k == "messages" {
-                continue;
-            }
-            if !messages_done && k.as_str() > "messages" {
-                push_member_sep(buf, &mut first);
-                buf.extend_from_slice(b"\"messages\":");
-                messages.emit_into(buf);
-                messages_done = true;
+            if let Some(messages) = &self.spliced_messages {
+                if k == "messages" {
+                    continue;
+                }
+                if !messages_done && k.as_str() > "messages" {
+                    push_member_sep(buf, &mut first);
+                    buf.extend_from_slice(b"\"messages\":");
+                    messages.emit_into(buf);
+                    messages_done = true;
+                }
             }
             push_member_sep(buf, &mut first);
             serde_json::to_writer(&mut *buf, k)?;
             buf.push(b':');
+            let value_start = buf.len();
             buf.extend_from_slice(v.get().as_bytes());
+            if k == "model" {
+                model_span = Some(value_start..buf.len());
+            }
         }
-        if !messages_done {
-            push_member_sep(buf, &mut first);
-            buf.extend_from_slice(b"\"messages\":");
-            messages.emit_into(buf);
+        if let Some(messages) = &self.spliced_messages {
+            if !messages_done {
+                push_member_sep(buf, &mut first);
+                buf.extend_from_slice(b"\"messages\":");
+                messages.emit_into(buf);
+            }
         }
         buf.push(b'}');
-        Ok(())
+        Ok(model_span)
     }
 
     /// Estimated serialized length of the payload in JSON format.
@@ -3376,7 +3335,8 @@ impl UpstreamPayload {
                 .map_or(0, SplicedMessages::estimated_len)
     }
 
-    /// Force `model` on multi-model retry rotation.
+    /// Force `model` for serialization reference tests.
+    #[cfg(test)]
     fn rewrite_model(&mut self, model_raw: &RawValue) {
         self.map.insert("model".to_string(), model_raw.to_owned());
     }
@@ -3405,6 +3365,18 @@ fn push_member_sep(buf: &mut Vec<u8>, first: &mut bool) {
 struct OutboundBody {
     bytes: Bytes,
     is_brotli: bool,
+}
+
+/// Successful Brotli makes the compressed outbound body self-sufficient for
+/// same-model retries. Only model rotation still needs the uncompressed JSON.
+fn release_uncompressed_replay(
+    replay: &mut Option<Bytes>,
+    is_brotli: bool,
+    model_patch_possible: bool,
+) {
+    if is_brotli && !model_patch_possible {
+        *replay = None;
+    }
 }
 
 /// Adaptive sliding window size for brotli compression:
@@ -3604,8 +3576,8 @@ async fn dispatch_upstream(
         || preset.config.prepend_raw.is_some()
         || preset.config.append_raw.is_some();
     let mut buf = Vec::with_capacity(payload.estimated_capacity(cot_active));
-    let mut payload_bytes = match payload.serialize_into(&mut buf) {
-        Ok(()) => Bytes::from(buf),
+    let mut model_span = match payload.serialize_into(&mut buf) {
+        Ok(span) => span,
         Err(e) => {
             state.stats.error_count.fetch_add(1, Ordering::Relaxed);
             return make_text_response(
@@ -3614,10 +3586,24 @@ async fn dispatch_upstream(
             );
         }
     };
+    let serialized = Bytes::from(buf);
+    // The serialized template and recorded span replace the RawValue map for
+    // retry fallback; release the map and any spliced RawValue immediately.
+    drop(payload);
+    let model_patch_possible = !options.operation.native() && preset.config.models.len() > 1;
+    if model_patch_possible && model_span.is_none() {
+        state.stats.error_count.fetch_add(1, Ordering::Relaxed);
+        return make_text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Serialized payload is missing its model span",
+        );
+    }
 
     // Compress the outbound body once; retries only patch the model literal,
     // so a re-encode happens only when that literal really changed.
-    let mut outbound = prep_outbound_body(&preset.config, payload_bytes.clone(), &req_id).await;
+    let mut outbound = prep_outbound_body(&preset.config, serialized.clone(), &req_id).await;
+    let mut payload_bytes = Some(serialized);
+    release_uncompressed_replay(&mut payload_bytes, outbound.is_brotli, model_patch_possible);
 
     let send_timeout = preset.config.read_timeout;
     let mut attempt = 0;
@@ -3641,34 +3627,37 @@ async fn dispatch_upstream(
                 preset.model_index.fetch_add(1, Ordering::Relaxed) % preset.config.models.len();
             let next_model = &preset.config.models[next_idx];
             let next_model_raw = &preset.config.models_raw[next_idx];
-            // A rotation only swaps the top-level model literal, so splice that
-            // span in the already-serialized body instead of re-serializing (and
-            // re-brotli'ing) multi-MB JSON on every retry under the permit.
-            match patch_serialized_model(&payload_bytes, next_model_raw.get()) {
+            // Different models have different configurations
+            // Patch only this attempt's serialized template, then compress its
+            // bytes afresh; never share a replay body across model identities.
+            let Some(current_bytes) = payload_bytes.clone() else {
+                state.stats.error_count.fetch_add(1, Ordering::Relaxed);
+                return make_text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Serialized replay body is unavailable for model rotation",
+                );
+            };
+            match patch_serialized_model(&current_bytes, &mut model_span, next_model_raw.get()) {
                 ModelPatch::Unchanged => {}
                 ModelPatch::Replaced(patched) => {
-                    payload_bytes = patched;
-                    // Brotli output is content-dependent, so a changed literal
-                    // always invalidates it (identical literals took the
-                    // Unchanged arm above and keep the old encode).
+                    // Brotli output is content- and model-dependent, so a changed
+                    // literal always requires a fresh encode for this model.
                     outbound = if preset.config.brotli_enabled {
-                        prep_outbound_body(&preset.config, payload_bytes.clone(), &req_id).await
+                        prep_outbound_body(&preset.config, patched.clone(), &req_id).await
                     } else {
                         OutboundBody {
-                            bytes: payload_bytes.clone(),
+                            bytes: patched.clone(),
                             is_brotli: false,
                         }
                     };
+                    payload_bytes = Some(patched);
                 }
-                // Body shape not recognized: fall back to a full re-serialize.
                 ModelPatch::NotFound => {
-                    payload.rewrite_model(next_model_raw);
-                    let mut buf = Vec::with_capacity(payload.estimated_capacity(cot_active));
-                    if payload.serialize_into(&mut buf).is_ok() {
-                        payload_bytes = Bytes::from(buf);
-                        outbound =
-                            prep_outbound_body(&preset.config, payload_bytes.clone(), &req_id).await;
-                    }
+                    state.stats.error_count.fetch_add(1, Ordering::Relaxed);
+                    return make_text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Serialized replay body has no valid model span",
+                    );
                 }
             }
             log(
@@ -7493,7 +7482,11 @@ mod tests {
         let mut p_raw = UpstreamPayload::new(m);
 
         let mut buf_raw = Vec::new();
-        p_raw.serialize_into(&mut buf_raw).unwrap();
+        let mut model_span = p_raw.serialize_into(&mut buf_raw).unwrap();
+        assert_eq!(
+            &buf_raw[model_span.clone().expect("model span")],
+            b"\"glm-5.3\""
+        );
 
         // Semantic JSON round-trip: the serialized payload parses back cleanly
         let val_from_raw: Value = serde_json::from_slice(&buf_raw).unwrap();
@@ -7511,7 +7504,11 @@ mod tests {
         p_raw.rewrite_model(&new_model_raw);
 
         let mut buf_raw2 = Vec::new();
-        p_raw.serialize_into(&mut buf_raw2).unwrap();
+        model_span = p_raw.serialize_into(&mut buf_raw2).unwrap();
+        assert_eq!(
+            &buf_raw2[model_span.expect("rewritten model span")],
+            b"\"z-ai/glm-5.3-alt\""
+        );
         let val2_from_raw: Value = serde_json::from_slice(&buf_raw2).unwrap();
         assert_eq!(val2_from_raw["model"], "z-ai/glm-5.3-alt");
         assert!(String::from_utf8(buf_raw2)
@@ -7524,7 +7521,8 @@ mod tests {
         let m_verbatim: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw_body).unwrap();
         let p_verbatim = UpstreamPayload::new(m_verbatim);
         let mut buf_verbatim = Vec::new();
-        p_verbatim.serialize_into(&mut buf_verbatim).unwrap();
+        let no_model_span = p_verbatim.serialize_into(&mut buf_verbatim).unwrap();
+        assert!(no_model_span.is_none());
         assert!(String::from_utf8(buf_verbatim)
             .unwrap()
             .contains(r#""\u0041""#));
@@ -7532,24 +7530,30 @@ mod tests {
 
     #[test]
     fn retry_model_patch_is_byte_identical_to_full_reserialize() {
-        // Client body whose messages embed an escaped `"model"` key: the patch
-        // scanner must only touch the depth-1 member.
-        let body = r#"{"messages":[{"role":"user","content":"{\"model\":\"evil\",\"a\":1}"}],"model":"model-a","stream":true,"temperature":0.7}"#;
+        // Escaped model text and a nested `"model"` key must not affect the
+        // exact value span recorded while the top-level map is emitted.
+        let body = r#"{"messages":[{"role":"user","content":"{\"model\":\"evil\",\"a\":1}"}],"model":"model-\"a\"-\u0041","stream":true,"temperature":0.7}"#;
         let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(body).unwrap();
+        let payload = UpstreamPayload::new(map.clone());
 
         let mut first_buf = Vec::new();
-        serde_json::to_writer(&mut first_buf, &map).unwrap();
+        let mut model_span = payload.serialize_into(&mut first_buf).unwrap();
+        assert_eq!(
+            first_buf[model_span.clone().expect("initial model span")]
+                .as_ref(),
+            map["model"].get().as_bytes(),
+            "span must cover the escaped model literal exactly"
+        );
         let mut patched = Bytes::from(first_buf);
 
-        // 3 retries with rotation, mixed literal lengths.
+        // Mixed literal lengths exercise both span-end growth and shrinkage.
         let rotation = [
             "\"z-ai/glm-5.3-alt\"",
             "\"m-b\"",
             "\"model-a-longer-name\"",
         ];
         for literal in rotation {
-            // Reference body: what the pre-patch code emitted (map rewrite +
-            // full re-serialize).
+            // Reference body: map rewrite + full re-serialize.
             let mut reference_map = map.clone();
             reference_map.insert(
                 "model".to_string(),
@@ -7558,7 +7562,7 @@ mod tests {
             let mut ref_buf = Vec::new();
             serde_json::to_writer(&mut ref_buf, &reference_map).unwrap();
 
-            match patch_serialized_model(&patched, literal) {
+            match patch_serialized_model(&patched, &mut model_span, literal) {
                 ModelPatch::Replaced(next) => patched = next,
                 _ => panic!("expected a model span patch for {literal}"),
             }
@@ -7566,6 +7570,11 @@ mod tests {
                 patched.as_ref(),
                 ref_buf.as_slice(),
                 "patched body diverged from full re-serialize for {literal}"
+            );
+            assert_eq!(
+                patched[model_span.clone().expect("updated model span")].as_ref(),
+                literal.as_bytes(),
+                "patch must update the recorded end for {literal}"
             );
         }
 
@@ -7575,30 +7584,57 @@ mod tests {
     }
 
     #[test]
-    fn model_patch_reports_unchanged_and_not_found() {
+    fn model_patch_uses_only_the_recorded_span_and_handles_missing_spans() {
         let body = r#"{"model":"m-a","stream":true}"#;
-        let bytes = Bytes::from_static(body.as_bytes());
+        let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(body).unwrap();
+        let payload = UpstreamPayload::new(map);
+        let mut buf = Vec::new();
+        let mut span = payload.serialize_into(&mut buf).unwrap();
+        let bytes = Bytes::from(buf);
         assert!(matches!(
-            patch_serialized_model(&bytes, "\"m-a\""),
+            patch_serialized_model(&bytes, &mut span, "\"m-a\""),
             ModelPatch::Unchanged
         ));
         assert!(matches!(
-            patch_serialized_model(&bytes, "\"m-b\""),
+            patch_serialized_model(&bytes, &mut span, "\"m-b\""),
             ModelPatch::Replaced(_)
         ));
 
-        // No top-level model (only a nested one): caller must re-serialize.
-        let nested = Bytes::from_static(br#"{"messages":[{"model":"x"}]}"#);
+        // A valid top-level model without a recorded span must not trigger a
+        // structural fallback scan. Dispatch treats this as an internal error.
+        let mut missing_span = None;
         assert!(matches!(
-            patch_serialized_model(&nested, "\"m-b\""),
+            patch_serialized_model(&bytes, &mut missing_span, "\"m-b\""),
             ModelPatch::NotFound
         ));
-        // Malformed body: no panic, just NotFound.
+        let mut invalid_span = Some(usize::MAX - 1..usize::MAX);
+        assert!(matches!(
+            patch_serialized_model(&bytes, &mut invalid_span, "\"m-b\""),
+            ModelPatch::NotFound
+        ));
         let junk = Bytes::from_static(br#"{"model":"#);
         assert!(matches!(
-            patch_serialized_model(&junk, "\"m-b\""),
+            patch_serialized_model(&junk, &mut missing_span, "\"m-b\""),
             ModelPatch::NotFound
         ));
+    }
+
+    #[test]
+    fn replay_releases_uncompressed_bytes_only_when_no_future_model_patch() {
+        for (is_brotli, model_patch_possible, retained) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let mut replay = Some(Bytes::from_static(b"uncompressed json"));
+            release_uncompressed_replay(&mut replay, is_brotli, model_patch_possible);
+            assert_eq!(
+                replay.is_some(),
+                retained,
+                "brotli={is_brotli}, model_patch_possible={model_patch_possible}"
+            );
+        }
     }
 
     #[test]
@@ -7651,7 +7687,8 @@ mod tests {
             },
         };
         let mut buf = Vec::new();
-        payload.serialize_into(&mut buf).unwrap();
+        let model_span = payload.serialize_into(&mut buf).unwrap();
+        assert_eq!(&buf[model_span.expect("spliced model span")], b"\"m-a\"");
         // Byte-for-byte what the old copy-the-array implementation emitted:
         // top-level keys sorted, client whitespace inside the array preserved.
         assert_eq!(
@@ -7679,7 +7716,8 @@ mod tests {
             },
         };
         let mut tail_buf = Vec::new();
-        tail_payload.serialize_into(&mut tail_buf).unwrap();
+        let tail_model_span = tail_payload.serialize_into(&mut tail_buf).unwrap();
+        assert!(tail_model_span.is_none());
         let tail_str = String::from_utf8(tail_buf).unwrap();
         assert_eq!(
             tail_str,
@@ -9329,12 +9367,8 @@ mod tests {
 
         let captured = bodies.lock().unwrap();
         assert_eq!(captured.len(), 3, "each attempt must send a body");
-        // The real serialized body (spliced messages included) must be patchable,
-        // otherwise dispatch would quietly fall back to a full re-serialize.
-        assert!(matches!(
-            patch_serialized_model(&Bytes::copy_from_slice(&captured[0]), "\"model-b\""),
-            ModelPatch::Replaced(_)
-        ));
+        // Distinct correct bodies on every attempt prove the real dispatch path
+        // patched its recorded span; there is no raw-map reserialization fallback.
         for (idx, model) in ["model-a", "model-b", "z-ai/model-c-long"]
             .iter()
             .enumerate()
