@@ -2647,6 +2647,50 @@ fn plan_messages_splice(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static FOLD_TEST_OWNED_ELEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOLD_TEST_OUTPUT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+trait FoldTestElement {
+    fn owned_element_count(&self) -> usize;
+}
+
+#[cfg(test)]
+impl FoldTestElement for Box<RawValue> {
+    fn owned_element_count(&self) -> usize {
+        1
+    }
+}
+
+#[cfg(test)]
+impl FoldTestElement for &RawValue {
+    fn owned_element_count(&self) -> usize {
+        0
+    }
+}
+
+#[cfg(test)]
+fn note_fold_test_element<T: FoldTestElement>(slot: &T) {
+    FOLD_TEST_OWNED_ELEMENTS.with(|n| n.set(n.get() + slot.owned_element_count()));
+}
+
+#[cfg(test)]
+fn reset_fold_test_costs() {
+    FOLD_TEST_OWNED_ELEMENTS.with(|n| n.set(0));
+    FOLD_TEST_OUTPUT_STARTS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+fn fold_test_costs() -> (usize, usize) {
+    (
+        FOLD_TEST_OWNED_ELEMENTS.with(|n| n.get()),
+        FOLD_TEST_OUTPUT_STARTS.with(|n| n.get()),
+    )
+}
+
 /// In-Content CoT Folding (`souffle_pout`):
 /// Folds `reasoning_content` (or `reasoning`) into `content` as `<think>\n...\n</think>\n\n`
 /// for assistant messages, while preserving user messages, non-assistant turns, and multi-modal text parts.
@@ -2661,31 +2705,48 @@ fn fold_in_content_cot(msgs_raw: &str) -> Option<Box<RawValue>> {
         return None;
     }
 
-    // 2. Borrow message elements as RawValue slices; only scan matching elements
-    let raw_msgs: Vec<Box<RawValue>> = serde_json::from_str(msgs_raw).ok()?;
-    let mut modified = false;
+    // 2. Borrow message elements as RawValue slices; only scan matching elements.
+    let raw_msgs: Vec<&RawValue> = serde_json::from_str(msgs_raw).ok()?;
 
-    // 3. Rebuild the array once: folded elements are spliced, the rest copied verbatim
-    let mut out = String::with_capacity(msgs_raw.len() + 1024);
-    out.push('[');
+    // 3. Allocate output only when the first element actually folds. Until then,
+    // every input element remains borrowed and a no-op returns without an output copy.
+    let mut out: Option<String> = None;
     for (i, slot) in raw_msgs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+        #[cfg(test)]
+        note_fold_test_element(slot);
         match fold_one_message(slot.get()) {
             Some(elem) => {
-                out.push_str(&elem);
-                modified = true;
+                let output = out.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    FOLD_TEST_OUTPUT_STARTS.with(|n| n.set(n.get() + 1));
+                    let mut output = String::with_capacity(msgs_raw.len() + 1024);
+                    output.push('[');
+                    for (previous_i, previous) in raw_msgs[..i].iter().enumerate() {
+                        if previous_i > 0 {
+                            output.push(',');
+                        }
+                        output.push_str(previous.get());
+                    }
+                    output
+                });
+                if i > 0 {
+                    output.push(',');
+                }
+                output.push_str(&elem);
             }
-            None => out.push_str(slot.get()),
+            None => {
+                if let Some(output) = out.as_mut() {
+                    if i > 0 {
+                        output.push(',');
+                    }
+                    output.push_str(slot.get());
+                }
+            }
         }
     }
+
+    let mut out = out?;
     out.push(']');
-
-    if !modified {
-        return None;
-    }
-
     RawValue::from_string(out).ok()
 }
 
@@ -4814,6 +4875,61 @@ fn log_midstream_upstream_error(e: UpstreamError, req_id: &str) -> &'static str 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHAT_SSE_TEST_COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHAT_SSE_TEST_ERROR_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHAT_SSE_TEST_DONE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHAT_SSE_TEST_LINES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CHAT_SSE_TEST_REPEAT_POSITIONS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn extend_chat_sse_buffer(buffer: &mut BytesMut, bytes: &[u8]) {
+    #[cfg(test)]
+    CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.set(n.get() + bytes.len()));
+    buffer.extend_from_slice(bytes);
+}
+
+const COALESCE_MAX_BYTES: usize = 32 * 1024;
+
+fn start_chat_coalescing(first: &Bytes, extra: &Bytes) -> BytesMut {
+    let mut buffer = BytesMut::with_capacity(first.len() + extra.len());
+    buffer.extend_from_slice(first);
+    buffer
+}
+
+#[cfg(test)]
+fn reset_chat_sse_test_observations() {
+    CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.set(0));
+    CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.set(0));
+    CHAT_SSE_TEST_DONE_COUNT.with(|n| n.set(0));
+    CHAT_SSE_TEST_LINES.with(|lines| lines.borrow_mut().clear());
+    CHAT_SSE_TEST_REPEAT_POSITIONS.with(|positions| positions.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn chat_sse_test_copied_bytes() -> usize {
+    CHAT_SSE_TEST_COPIED_BYTES.with(|n| n.get())
+}
+
+#[cfg(test)]
+fn chat_sse_test_error_and_done_counts() -> (usize, usize) {
+    (
+        CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.get()),
+        CHAT_SSE_TEST_DONE_COUNT.with(|n| n.get()),
+    )
+}
+
+#[cfg(test)]
+fn chat_sse_test_lines() -> Vec<Vec<u8>> {
+    CHAT_SSE_TEST_LINES.with(|lines| lines.borrow().clone())
+}
+
+#[cfg(test)]
+fn chat_sse_test_repeat_positions() -> Vec<usize> {
+    CHAT_SSE_TEST_REPEAT_POSITIONS.with(|positions| positions.borrow().clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_response(
     upstream_status: StatusCode,
@@ -4901,24 +5017,28 @@ fn stream_response(
                              warned_huge_sse_line: &mut bool,
                              received_at: Instant|
          -> Option<RepeatMatch> {
-            sse_buffer.extend_from_slice(chunk);
-            if sse_buffer.len() > 1024 * 1024 && !*warned_huge_sse_line {
-                *warned_huge_sse_line = true;
-                log(
-                    "Warning: SSE buffer exceeded 1MB without newline (malformed upstream)",
-                    Some(&req_id_clone),
-                );
-            }
-            let mut start = 0;
+            let mut warn_large_fragment = |len: usize| {
+                if len > 1024 * 1024 && !*warned_huge_sse_line {
+                    *warned_huge_sse_line = true;
+                    log(
+                        "Warning: SSE buffer exceeded 1MB without newline (malformed upstream)",
+                        Some(&req_id_clone),
+                    );
+                }
+            };
             let mut repeat_hit = None;
-            while let Some(rel) = memchr::memchr(b'\n', &sse_buffer[start..]) {
-                let pos = start + rel;
-                let line = &sse_buffer[start..pos];
+            let mut observe_line = |line: &[u8], pos: usize| -> bool {
                 if !line.is_empty() {
+                    #[cfg(test)]
+                    CHAT_SSE_TEST_LINES.with(|lines| lines.borrow_mut().push(line.to_vec()));
                     if chat_sse_line_has_error(line) {
+                        #[cfg(test)]
+                        CHAT_SSE_TEST_ERROR_COUNT.with(|n| n.set(n.get() + 1));
                         shared_metrics.seen_error.store(true, Ordering::Relaxed);
                     }
                     if !*seen_done && is_sse_done_line(line) {
+                        #[cfg(test)]
+                        CHAT_SSE_TEST_DONE_COUNT.with(|n| n.set(n.get() + 1));
                         *seen_done = true;
                         shared_metrics.seen_done.store(true, Ordering::Relaxed);
                     } else if FINDER_USAGE.find(line).is_some() {
@@ -4931,7 +5051,8 @@ fn stream_response(
                     }
                     if upstream_status.is_success()
                         && !token_timing.recorded()
-                        && chat_sse_line_has_generated_delta(line) {
+                        && chat_sse_line_has_generated_delta(line)
+                    {
                         if let Some(ttft) = token_timing.record_at(received_at) {
                             log(
                                 &format!("TTFT={ttft:.3}s to first generated delta"),
@@ -4941,21 +5062,48 @@ fn stream_response(
                     }
                     if repeat_hit.is_none() && pos >= repeat_skip_until {
                         if let Some(ref mut w) = repeat_watch {
+                            #[cfg(test)]
+                            CHAT_SSE_TEST_REPEAT_POSITIONS.with(|positions| positions.borrow_mut().push(pos));
                             repeat_hit = w.feed_sse_line(line);
-                            if repeat_hit.is_some() {
-                                break;
-                            }
+                            return repeat_hit.is_some();
                         }
                     }
                 }
-                start = pos + 1;
-            }
-            if start > 0 {
-                if start == sse_buffer.len() {
-                    sse_buffer.clear();
-                } else {
-                    let _ = sse_buffer.split_to(start);
+                false
+            };
+
+            let mut chunk_start = 0;
+            let mut position_base = 0;
+            if !sse_buffer.is_empty() {
+                let Some(rel) = memchr::memchr(b'\n', chunk) else {
+                    extend_chat_sse_buffer(sse_buffer, chunk);
+                    warn_large_fragment(sse_buffer.len());
+                    return repeat_hit;
+                };
+                // Complete only the old fragment; the rest of this chunk is still borrowed.
+                extend_chat_sse_buffer(sse_buffer, &chunk[..=rel]);
+                warn_large_fragment(sse_buffer.len());
+                let pos = sse_buffer.len() - 1;
+                if observe_line(&sse_buffer[..pos], pos) {
+                    return repeat_hit;
                 }
+                sse_buffer.clear();
+                chunk_start = rel + 1;
+                position_base = pos + 1;
+            }
+
+            let mut start = chunk_start;
+            while let Some(rel) = memchr::memchr(b'\n', &chunk[start..]) {
+                let chunk_pos = start + rel;
+                let pos = position_base + (chunk_pos - chunk_start);
+                if observe_line(&chunk[start..chunk_pos], pos) {
+                    return repeat_hit;
+                }
+                start = chunk_pos + 1;
+            }
+            if start < chunk.len() {
+                extend_chat_sse_buffer(sse_buffer, &chunk[start..]);
+                warn_large_fragment(sse_buffer.len());
             }
             repeat_hit
         };
@@ -4981,7 +5129,6 @@ fn stream_response(
 
         // Stream remaining chunks from upstream with single pinned idle timeout Sleep
         // and non-blocking burst chunk coalescing (0 extra copies for single ready frames).
-        const COALESCE_MAX_BYTES: usize = 32 * 1024;
         let read_timeout = preset_clone.config.read_timeout;
         let throttle_reset = read_timeout >= Duration::from_secs(2);
         let start_now = tokio::time::Instant::now();
@@ -5069,13 +5216,8 @@ fn stream_response(
                                         hit_during_drain = Some(hit);
                                         break;
                                     }
-                                    let buf = coalesced.get_or_insert_with(|| {
-                                        let mut b = BytesMut::with_capacity(
-                                            (buffered_len + extra.len()).min(COALESCE_MAX_BYTES),
-                                        );
-                                        b.extend_from_slice(&first);
-                                        b
-                                    });
+                                    let buf = coalesced
+                                        .get_or_insert_with(|| start_chat_coalescing(&first, &extra));
                                     buffered_len += extra.len();
                                     buf.extend_from_slice(&extra);
                                 }
@@ -6124,6 +6266,145 @@ mod tests {
         assert_eq!(stats.ttft_samples.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn chat_sse_complete_input_scans_without_copying() {
+        let wire = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"reasoning_tokens\":1}}\n\ndata: [DONE]\n\n",
+        );
+        let expected_lines: Vec<Vec<u8>> = wire
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| line.to_vec())
+            .collect();
+        let (body, state) = collect_chat_sse_test_stream(vec![wire.clone()], false).await;
+        assert_eq!(body, wire);
+        assert_eq!(chat_sse_test_lines(), expected_lines);
+        assert_eq!(
+            chat_sse_test_copied_bytes(),
+            0,
+            "complete lines must be scanned in the input without an intermediate copy"
+        );
+        assert_eq!(state.stats.total_tokens_prompt.load(Ordering::Relaxed), 2);
+        assert_eq!(state.stats.total_tokens_completion.load(Ordering::Relaxed), 3);
+        assert_eq!(state.stats.total_tokens_reasoning.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_sse_every_byte_split_preserves_wire_observations_and_copy_budget() {
+        for (label, delimiter) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let separator = format!("{delimiter}{delimiter}");
+            let frames = [
+                r#"data: {"choices":[{"delta":{"content":"hé🦀"}}]}"#,
+                r#"data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"reasoning_tokens":1}}"#,
+                "event: error",
+                "data: [DONE]",
+            ];
+            let wire = Bytes::from(format!("{}{separator}", frames.join(&separator)));
+            let expected_lines: Vec<Vec<u8>> = wire
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_vec())
+                .collect();
+            let crlf_boundary = (delimiter == "\r\n").then(|| {
+                wire.windows(2)
+                    .position(|window| window == b"\r\n")
+                    .unwrap()
+                    + 1
+            });
+            let mut exercised_crlf_boundary = crlf_boundary.is_none();
+            for split_at in 1..wire.len() {
+                exercised_crlf_boundary |= crlf_boundary == Some(split_at);
+                let first = Bytes::copy_from_slice(&wire[..split_at]);
+                let second = Bytes::copy_from_slice(&wire[split_at..]);
+                let (body, state) = collect_chat_sse_test_stream(vec![first, second], false).await;
+                assert_eq!(body, wire, "wire changed at {label} byte split {split_at}");
+                assert_eq!(
+                    chat_sse_test_lines(),
+                    expected_lines,
+                    "complete-line observation changed at {label} byte split {split_at}"
+                );
+                assert_eq!(
+                    chat_sse_test_error_and_done_counts(),
+                    (1, 1),
+                    "error/DONE handling changed at {label} byte split {split_at}"
+                );
+                assert!(
+                    chat_sse_test_copied_bytes() < wire.len(),
+                    "{label} split {split_at} copied every input byte instead of scanning complete input lines"
+                );
+                assert_eq!(state.stats.total_tokens_prompt.load(Ordering::Relaxed), 2);
+                assert_eq!(state.stats.total_tokens_completion.load(Ordering::Relaxed), 3);
+                assert_eq!(state.stats.total_tokens_reasoning.load(Ordering::Relaxed), 1);
+                assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+            }
+            assert!(
+                exercised_crlf_boundary,
+                "the exhaustive split run must include the byte between CR and LF"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_sse_fragment_completion_preserves_repeat_offsets_and_copies_only_needed_bytes() {
+        let first_complete = br#"data: {"choices":[{"delta":{"content":"first"}}]}"#;
+        let first_tail = br#"data: {"choices":[{"delta":{"content":"sec"#;
+        let second_suffix = br#"ond"}}]}"#;
+        for (label, delimiter) in [("LF", "\n"), ("CRLF", "\r\n")] {
+            let separator = format!("{delimiter}{delimiter}");
+            let first = [first_complete.as_slice(), separator.as_bytes(), first_tail].concat();
+            let second = [
+                second_suffix.as_slice(),
+                separator.as_bytes(),
+                b"data: [DONE]".as_slice(),
+                separator.as_bytes(),
+            ]
+            .concat();
+            let wire = [first.clone(), second.clone()].concat();
+            let expected_lines: Vec<Vec<u8>> = wire
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_vec())
+                .collect();
+            let second_newline = memchr::memchr(b'\n', &second).unwrap();
+            let done_newline = memchr::memmem::find(&second, b"data: [DONE]").unwrap()
+                + b"data: [DONE]".len()
+                + delimiter.len()
+                - 1;
+            let mut expected_repeat_positions =
+                vec![first_tail.len() + second_newline, first_tail.len() + done_newline];
+            if delimiter == "\r\n" {
+                expected_repeat_positions.insert(1, first_tail.len() + second_newline + 2);
+                expected_repeat_positions.push(first_tail.len() + done_newline + 2);
+            }
+            let (body, _) = collect_chat_sse_test_stream(
+                vec![Bytes::from(first), Bytes::from(second)],
+                true,
+            )
+            .await;
+            assert_eq!(body.as_ref(), wire.as_slice(), "wire changed for {label}");
+            assert_eq!(
+                chat_sse_test_lines(),
+                expected_lines,
+                "ordered observations changed for {label}"
+            );
+            assert_eq!(
+                chat_sse_test_error_and_done_counts(),
+                (0, 1),
+                "DONE handling changed for {label}"
+            );
+            assert_eq!(
+                chat_sse_test_repeat_positions(),
+                expected_repeat_positions,
+                "repeat observation must retain buffered-line offsets and skip the pre-fed {label} prefix"
+            );
+            assert_eq!(
+                chat_sse_test_copied_bytes(),
+                first_tail.len() + second_newline + 1,
+                "a {label} fragment may copy only its old tail and the bytes through its completing newline"
+            );
+        }
+    }
+
     #[test]
     fn chat_sse_ttft_probe_ignores_setup_empty_and_terminal_frames() {
         for line in [
@@ -7020,6 +7301,25 @@ mod tests {
             b"h3-ok"
         );
         srv.abort();
+    }
+
+    async fn collect_chat_sse_test_stream(
+        chunks: Vec<Bytes>,
+        degen_repeat: bool,
+    ) -> (Bytes, Arc<AppState>) {
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![MockUpstreamReply::StreamChunks {
+            chunks,
+            delay_ms: 0,
+        }])
+        .await;
+        let state = make_test_app_state(&format!("http://{addr}/v1"), degen_repeat, 1);
+        let response = handle_chat_completions(State(state.clone()), make_chat_req(true)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        reset_chat_sse_test_observations();
+        let body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        (body, state)
     }
 
     #[tokio::test]
@@ -8279,6 +8579,37 @@ mod tests {
             "<think>\nThe user is asking about physics of light scattering.\n</think>\n\nRayleigh scattering causes the blue color."
         );
         assert_eq!(parsed[1]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn test_souffle_pout_noop_has_no_owned_elements_or_output_allocation() {
+        let raw = concat!(
+            r#"[{"role":"user","content":"verbatim \u0041"},"#,
+            r#"{"role":"assistant","content":"done","reasoning_content":""}]"#,
+        );
+        reset_fold_test_costs();
+        assert!(fold_in_content_cot(raw).is_none());
+        assert_eq!(
+            fold_test_costs(),
+            (0, 0),
+            "a no-op must not own each element or start a whole-array output"
+        );
+    }
+
+    #[test]
+    fn test_souffle_pout_fold_borrows_elements_and_starts_output_once() {
+        let raw = concat!(
+            r#"[{"role":"user","content":"verbatim \u0041"},"#,
+            r#"{"role":"assistant","content":"answer","reasoning_content":"think"}]"#,
+        );
+        reset_fold_test_costs();
+        let folded = fold_in_content_cot(raw).expect("assistant turn should fold");
+        assert!(folded.get().contains(r#"{"role":"user","content":"verbatim \u0041"}"#));
+        assert_eq!(
+            fold_test_costs(),
+            (0, 1),
+            "folding should borrow input elements and allocate output only after the first fold"
+        );
     }
 
     #[test]
@@ -9736,11 +10067,38 @@ mod tests {
         let state = make_test_app_state(&format!("http://{addr}/v1"), false, 2);
         let resp = handle_chat_completions(State(state.clone()), make_chat_req(true)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        reset_chat_sse_test_observations();
         let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
         assert_eq!(body.len(), huge_line.len() + "data: [DONE]\n\n".len());
+        assert!(
+            chat_sse_test_copied_bytes() < body.len(),
+            "the huge fragmented line must not recopy complete trailing frames"
+        );
         assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn chat_coalescing_known_pair_does_not_regrow_over_32k() {
+        let first = Bytes::from(vec![b'a'; 20 * 1024]);
+        let extra = Bytes::from(vec![b'b'; 20 * 1024]);
+        let mut buffer = start_chat_coalescing(&first, &extra);
+        let initial_capacity = buffer.capacity();
+        buffer.extend_from_slice(&extra);
+        assert_eq!(
+            initial_capacity,
+            first.len() + extra.len(),
+            "the known first+extra pair must be reserved up front"
+        );
+        assert_eq!(
+            buffer.capacity(),
+            initial_capacity,
+            "appending the known extra frame must not immediately regrow the buffer"
+        );
+        assert_eq!(buffer.len(), first.len() + extra.len());
+        assert_eq!(&buffer[..first.len()], first.as_ref());
+        assert_eq!(&buffer[first.len()..], extra.as_ref());
     }
 
     #[tokio::test]
