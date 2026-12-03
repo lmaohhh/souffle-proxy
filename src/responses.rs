@@ -162,7 +162,114 @@ fn object_field(
     }
 }
 
-fn reject_stored_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
+#[cfg(test)]
+thread_local! {
+    static TOP_LEVEL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INPUT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROBED_ITEM_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_IDLE_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_STREAM_INVALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_CONNECTION_INVALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn validation_counts() -> (usize, usize, usize) {
+    (
+        TOP_LEVEL_VALIDATIONS.get(),
+        INPUT_VALIDATIONS.get(),
+        PROBED_ITEM_FIELDS.get(),
+    )
+}
+
+#[cfg(test)]
+fn reset_validation_counts() {
+    TOP_LEVEL_VALIDATIONS.set(0);
+    INPUT_VALIDATIONS.set(0);
+    PROBED_ITEM_FIELDS.set(0);
+}
+
+#[cfg(test)]
+fn native_idle_timer_count() -> usize {
+    NATIVE_IDLE_TIMERS.get()
+}
+
+#[cfg(test)]
+fn reset_native_idle_timer_count() {
+    NATIVE_IDLE_TIMERS.set(0);
+}
+
+#[cfg(test)]
+fn native_invalidation_counts() -> (usize, usize) {
+    (
+        NATIVE_STREAM_INVALIDATIONS.get(),
+        NATIVE_CONNECTION_INVALIDATIONS.get(),
+    )
+}
+
+#[cfg(test)]
+fn reset_native_invalidation_counts() {
+    NATIVE_STREAM_INVALIDATIONS.set(0);
+    NATIVE_CONNECTION_INVALIDATIONS.set(0);
+}
+
+#[derive(Default)]
+struct ItemProbe {
+    kind: Option<Value>,
+    id: bool,
+    role: bool,
+    content: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ItemProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ItemProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Responses input item")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<ItemProbe, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut probe = ItemProbe::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => probe.kind = map.next_value()?,
+                        "id" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.id = true;
+                        }
+                        "role" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.role = true;
+                        }
+                        "content" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.content = true;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(probe)
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
+}
+
+fn reject_top_level_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
+    #[cfg(test)]
+    TOP_LEVEL_VALIDATIONS.set(TOP_LEVEL_VALIDATIONS.get() + 1);
     for key in ["previous_response_id", "conversation"] {
         if map.get(key).is_some_and(|v| v.get().trim() != "null") {
             return Err(format!("Stateless Responses does not support '{key}'; replay the complete input history instead"));
@@ -174,23 +281,33 @@ fn reject_stored_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), St
     {
         return Err("Stateless Responses does not support background execution".into());
     }
+    Ok(())
+}
+
+fn reject_input_references(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
     if let Some(input) = map.get("input") {
         if input.get().trim_start().starts_with('[') {
+            #[cfg(test)]
+            INPUT_VALIDATIONS.set(INPUT_VALIDATIONS.get() + 1);
             let items: Vec<&RawValue> =
                 serde_json::from_str(input.get()).map_err(|e| format!("Invalid input: {e}"))?;
             for item in items {
-                if let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(item.get())
-                {
-                    let explicit_reference = fields
-                        .get("type")
-                        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-                        .as_deref()
+                if let Ok(probe) = serde_json::from_str::<ItemProbe>(item.get()) {
+                    #[cfg(test)]
+                    PROBED_ITEM_FIELDS.set(
+                        PROBED_ITEM_FIELDS.get()
+                            + usize::from(probe.kind.is_some())
+                            + usize::from(probe.id)
+                            + usize::from(probe.role)
+                            + usize::from(probe.content),
+                    );
+                    let explicit_reference = probe.kind.as_ref().and_then(Value::as_str)
                         == Some("item_reference");
                     // ItemReference.type is optional. A complete implicit
                     // message may also have an id, so retain role/content items.
-                    let implicit_reference = fields.contains_key("id")
-                        && fields.get("type").is_none_or(|v| v.get().trim() == "null")
-                        && !(fields.contains_key("role") && fields.contains_key("content"));
+                    let implicit_reference = probe.id
+                        && probe.kind.is_none()
+                        && !(probe.role && probe.content);
                     if explicit_reference || implicit_reference {
                         return Err("Stateless Responses cannot resolve item_reference; send the complete item".into());
                     }
@@ -249,7 +366,8 @@ fn prepare_payload(
     }
     // Validate the caller before injection as well: never erase an unsupported
     // ID continuation and accidentally generate without its promised context.
-    reject_stored_context(&map)?;
+    reject_top_level_context(&map)?;
+    reject_input_references(&map)?;
     let mut reasoning = if operation == Operation::Create {
         object_field(&map, "reasoning")?
     } else {
@@ -302,7 +420,9 @@ fn prepare_payload(
         map.insert("include".into(), raw(json!(include)));
         map.insert("store".into(), raw(json!(false)));
     }
-    reject_stored_context(&map)?;
+    if operation == Operation::Create {
+        reject_top_level_context(&map)?;
+    }
     map.insert("model".into(), config.models_raw[0].clone());
     Ok((
         UpstreamPayload {
@@ -496,6 +616,10 @@ struct Observation {
     cached: u64,
     buffer: BytesMut,
     data: Vec<u8>,
+    #[cfg(test)]
+    copied_line_bytes: usize,
+    #[cfg(test)]
+    copied_data_bytes: usize,
     malformed: bool,
     skip_lf: bool,
 }
@@ -552,6 +676,43 @@ impl Observation {
         generated_delta
     }
 
+    fn complete_line(&mut self, line: &[u8], terminator: u8, limit: usize) -> bool {
+        if self.skip_lf && line.is_empty() && terminator == b'\n' {
+            self.skip_lf = false;
+            return false;
+        }
+        self.skip_lf = terminator == b'\r';
+        if line.is_empty() {
+            if self.data.is_empty() {
+                return false;
+            }
+            let generated_delta = match serde_json::from_slice::<Metadata>(&self.data) {
+                Ok(value) => self.value(&value, true),
+                Err(_) => false,
+            };
+            // Metadata owns everything it needs; retain the event allocation after use.
+            self.data.clear();
+            return generated_delta;
+        }
+        if let Some(data) = line.strip_prefix(b"data:") {
+            let data = data.strip_prefix(b" ").unwrap_or(data);
+            if self.data.len().saturating_add(data.len()).saturating_add(1) > limit {
+                self.malformed = true;
+                self.data.clear();
+                return false;
+            }
+            if !self.data.is_empty() {
+                self.data.push(b'\n');
+            }
+            #[cfg(test)]
+            {
+                self.copied_data_bytes += data.len();
+            }
+            self.data.extend_from_slice(data);
+        }
+        false
+    }
+
     fn feed(&mut self, mut chunk: &[u8], limit: usize) -> bool {
         if self.malformed {
             return false;
@@ -561,12 +722,35 @@ impl Observation {
             // Bound unfinished lines and event data, not transport chunks:
             // one H2/H3 read can contain arbitrarily many complete events.
             let end = memchr::memchr2(b'\n', b'\r', chunk);
+            if self.buffer.is_empty() {
+                if let Some(end) = end {
+                    let len = end + 1;
+                    if len > limit {
+                        self.malformed = true;
+                        self.data.clear();
+                        return generated_delta;
+                    }
+                    generated_delta |= self.complete_line(&chunk[..end], chunk[end], limit);
+                    chunk = &chunk[len..];
+                    if self.malformed {
+                        return generated_delta;
+                    }
+                    continue;
+                }
+            }
+
+            // Only an unfinished line needs an owned buffer. Complete lines above
+            // are borrowed synchronously from the transport chunk.
             let len = end.map_or(chunk.len(), |end| end + 1);
             if self.buffer.len().saturating_add(len) > limit {
                 self.malformed = true;
                 self.buffer.clear();
                 self.data.clear();
                 return generated_delta;
+            }
+            #[cfg(test)]
+            {
+                self.copied_line_bytes += len;
             }
             self.buffer.extend_from_slice(&chunk[..len]);
             chunk = &chunk[len..];
@@ -575,33 +759,33 @@ impl Observation {
             }
             let line = self.buffer.split_to(self.buffer.len());
             let terminator = line[line.len() - 1];
-            let line = &line[..line.len() - 1];
-            if self.skip_lf && line.is_empty() && terminator == b'\n' {
-                self.skip_lf = false;
-                continue;
-            }
-            self.skip_lf = terminator == b'\r';
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    let data = std::mem::take(&mut self.data);
-                    if let Ok(value) = serde_json::from_slice::<Metadata>(&data) {
-                        generated_delta |= self.value(&value, true);
-                    }
-                }
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                let data = data.strip_prefix(b" ").unwrap_or(data);
-                if self.data.len().saturating_add(data.len()).saturating_add(1) > limit {
-                    self.malformed = true;
-                    self.data.clear();
-                    return generated_delta;
-                }
-                if !self.data.is_empty() {
-                    self.data.push(b'\n');
-                }
-                self.data.extend_from_slice(data);
+            generated_delta |= self.complete_line(&line[..line.len() - 1], terminator, limit);
+            if self.malformed {
+                return generated_delta;
             }
         }
         generated_delta
+    }
+}
+
+
+fn observe_native_chunk(
+    observation: &mut Observation,
+    chunk: &[u8],
+    max_body_bytes: usize,
+    measure_ttft: bool,
+    token_timing: &FirstTokenTiming,
+    received_at: Instant,
+    req_id: &str,
+) {
+    let generated_delta = observation.feed(chunk, max_body_bytes);
+    if measure_ttft && generated_delta {
+        if let Some(ttft) = token_timing.record_at(received_at) {
+            log(
+                &format!("TTFT={ttft:.3}s to first generated delta"),
+                Some(req_id),
+            );
+        }
     }
 }
 
@@ -839,42 +1023,183 @@ pub(crate) async fn forward(
         let _permit = permit; let _active_guard = active_guard; let _guard = guard;
         let mut observation = Observation::default();
         let measure_ttft = operation == Operation::Create;
+        const COALESCE_MAX_BYTES: usize = 32 * 1024;
+        let read_timeout = preset.config.read_timeout;
+        let throttle_reset = read_timeout >= Duration::from_secs(2);
+        let start_now = tokio::time::Instant::now();
+        #[cfg(test)]
+        NATIVE_IDLE_TIMERS.set(NATIVE_IDLE_TIMERS.get() + 1);
+        let deadline_sleep = tokio::time::sleep_until(start_now + read_timeout);
+        tokio::pin!(deadline_sleep);
+        let mut last_deadline_reset = start_now;
+        let mut last_chunk_at = start_now;
         loop {
-            let chunk = match tokio::time::timeout(preset.config.read_timeout, upstream.next()).await {
-                Ok(Some(Ok(chunk))) => chunk,
-                Ok(None) => {
+            let next_res = tokio::select! {
+                biased;
+                res = upstream.next() => Some(res),
+                () = &mut deadline_sleep => None,
+            };
+            match next_res {
+                Some(Some(Ok(first))) => {
+                    let now = tokio::time::Instant::now();
+                    last_chunk_at = now;
+                    if !throttle_reset
+                        || now.duration_since(last_deadline_reset) >= Duration::from_secs(1)
+                    {
+                        deadline_sleep.as_mut().reset(now + read_timeout);
+                        last_deadline_reset = now;
+                    }
+                    if first.is_empty() {
+                        continue;
+                    }
+
+                    let mut coalesced: Option<BytesMut> = None;
+                    let mut buffered_len = first.len();
+                    let mut malformed_during_drain = false;
+                    let mut post_drain_err = None;
+                    let mut post_drain_eof = false;
+                    observe_native_chunk(&mut observation, &first, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                    if observation.malformed {
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes"));
+                        break;
+                    }
+
+                    if observation.terminal == Terminal::Pending && buffered_len < COALESCE_MAX_BYTES {
+                        while buffered_len < COALESCE_MAX_BYTES {
+                            // Drain only frames that are ready now. Pending ends the burst
+                            // immediately; it never waits for another upstream read or timer.
+                            let ready = futures_util::future::poll_fn(|cx| {
+                                match upstream.poll_next_unpin(cx) {
+                                    std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(item)),
+                                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                                }
+                            })
+                            .await;
+                            match ready {
+                                Some(Some(Ok(extra))) => {
+                                    let now = tokio::time::Instant::now();
+                                    last_chunk_at = now;
+                                    if !throttle_reset
+                                        || now.duration_since(last_deadline_reset) >= Duration::from_secs(1)
+                                    {
+                                        deadline_sleep.as_mut().reset(now + read_timeout);
+                                        last_deadline_reset = now;
+                                    }
+                                    if extra.is_empty() {
+                                        continue;
+                                    }
+                                    observe_native_chunk(&mut observation, &extra, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                                    if observation.malformed {
+                                        malformed_during_drain = true;
+                                        break;
+                                    }
+                                    let buf = coalesced.get_or_insert_with(|| {
+                                        let mut buf = BytesMut::with_capacity(buffered_len + extra.len());
+                                        buf.extend_from_slice(&first);
+                                        buf
+                                    });
+                                    buffered_len += extra.len();
+                                    buf.extend_from_slice(&extra);
+                                    if observation.terminal != Terminal::Pending {
+                                        break;
+                                    }
+                                }
+                                Some(Some(Err(e))) => {
+                                    post_drain_err = Some(e);
+                                    break;
+                                }
+                                Some(None) => {
+                                    post_drain_eof = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+
+                    let out = coalesced.map(|buf| buf.freeze()).unwrap_or(first);
+                    metrics.chunks.fetch_add(1, Ordering::Relaxed);
+                    metrics.bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
+                    if let Some(usage) = &observation.usage {
+                        publish_sse_usage(usage, &metrics);
+                    }
+                    cached.store(observation.cached, Ordering::Relaxed);
+                    terminal.store(observation.terminal as u8, Ordering::Relaxed);
+                    if malformed_during_drain
+                        || post_drain_err.is_some()
+                        || (post_drain_eof && observation.terminal == Terminal::Pending)
+                    {
+                        terminal.store(2, Ordering::Relaxed);
+                    }
+                    if let Some(e) = post_drain_err.as_ref() {
+                        let conn_id = upstream.conn_id();
+                        if e.is_stream_scoped() {
+                            #[cfg(test)]
+                            NATIVE_STREAM_INVALIDATIONS.set(NATIVE_STREAM_INVALIDATIONS.get() + 1);
+                            preset.client.invalidate_stream_if_same(conn_id).await;
+                        } else {
+                            #[cfg(test)]
+                            NATIVE_CONNECTION_INVALIDATIONS.set(NATIVE_CONNECTION_INVALIDATIONS.get() + 1);
+                            preset.client.invalidate_if_same(conn_id).await;
+                        }
+                    }
+                    yield Ok::<Bytes, std::io::Error>(out);
+
+                    if malformed_during_drain {
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes"));
+                        break;
+                    }
+                    if let Some(e) = post_drain_err {
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::other(format!("Responses stream failed: {e}")));
+                        break;
+                    }
+                    if post_drain_eof {
+                        if observation.terminal == Terminal::Pending {
+                            terminal.store(2, Ordering::Relaxed);
+                            yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Responses stream ended before a terminal event"));
+                        }
+                        break;
+                    }
+                    if observation.terminal != Terminal::Pending {
+                        break;
+                    }
+                }
+                Some(Some(Err(e))) => {
+                    let conn_id = upstream.conn_id();
+                    if e.is_stream_scoped() {
+                        preset.client.invalidate_stream_if_same(conn_id).await;
+                    } else {
+                        preset.client.invalidate_if_same(conn_id).await;
+                    }
+                    terminal.store(2, Ordering::Relaxed);
+                    yield Err(std::io::Error::other(format!("Responses stream failed: {e}")));
+                    break;
+                }
+                Some(None) => {
                     if observation.terminal == Terminal::Pending {
                         terminal.store(2, Ordering::Relaxed);
                         yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Responses stream ended before a terminal event"));
                     }
                     break;
                 }
-                Ok(Some(Err(e))) => {
-                    let conn_id = upstream.conn_id();
-                    if e.is_stream_scoped() { preset.client.invalidate_stream_if_same(conn_id).await; }
-                    else { preset.client.invalidate_if_same(conn_id).await; }
+                None => {
+                    let exact_deadline = last_chunk_at + read_timeout;
+                    let now = tokio::time::Instant::now();
+                    if now < exact_deadline {
+                        // A throttled reset may leave the old deadline armed. Extend
+                        // it to the exact activity deadline instead of firing early.
+                        deadline_sleep.as_mut().reset(exact_deadline);
+                        last_deadline_reset = now;
+                        continue;
+                    }
                     terminal.store(2, Ordering::Relaxed);
-                    yield Err(std::io::Error::other(format!("Responses stream failed: {e}"))); break;
-                }
-                Err(_) => { terminal.store(2, Ordering::Relaxed); yield Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Responses stream idle timeout")); break; }
-            };
-            let received_at = Instant::now();
-            let generated_delta = observation.feed(&chunk, preset.config.max_body_bytes);
-            if measure_ttft && generated_delta {
-                if let Some(ttft) = token_timing.record_at(received_at) {
-                    log(
-                        &format!("TTFT={ttft:.3}s to first generated delta"),
-                        Some(&req_id),
-                    );
+                    yield Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Responses stream idle timeout"));
+                    break;
                 }
             }
-            if observation.malformed { terminal.store(2, Ordering::Relaxed); yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes")); break; }
-            metrics.chunks.fetch_add(1, Ordering::Relaxed); metrics.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            if let Some(usage) = &observation.usage { publish_sse_usage(usage, &metrics); }
-            cached.store(observation.cached, Ordering::Relaxed);
-            terminal.store(observation.terminal as u8, Ordering::Relaxed);
-            yield Ok::<Bytes, std::io::Error>(chunk);
-            if observation.terminal != Terminal::Pending { break; }
         }
     };
     let mut response = Response::new(Body::from_stream(body));
@@ -953,6 +1278,88 @@ mod tests {
         (addr, captured)
     }
 
+    async fn resetting_server(chunks: Vec<Bytes>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                return;
+            };
+            let Some(Ok((request, mut respond))) = connection.accept().await else {
+                return;
+            };
+            let mut body = request.into_body();
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap();
+            tokio::spawn(async move {
+                let Ok(mut send) = respond.send_response(response, false) else {
+                    return;
+                };
+                for chunk in chunks {
+                    if send.send_data(chunk, false).is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                send.send_reset(h2::Reason::INTERNAL_ERROR);
+            });
+            // Drive the connection while the response task flushes data then resets.
+            let _ = connection.accept().await;
+        });
+        addr
+    }
+
+    async fn goaway_server(chunks: Vec<Bytes>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                return;
+            };
+            let Some(Ok((request, mut respond))) = connection.accept().await else {
+                return;
+            };
+            let mut body = request.into_body();
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap();
+            let Ok(mut send) = respond.send_response(response, false) else {
+                return;
+            };
+            for chunk in chunks {
+                if send.send_data(chunk, false).is_err() {
+                    return;
+                }
+            }
+            // Flush the response head and data before failing the whole connection.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                connection.accept(),
+            )
+            .await;
+            connection.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
+            let _ = connection.accept().await;
+        });
+        addr
+    }
+
     pub(super) fn native_state(base: &str) -> Arc<AppState> {
         let mut state = crate::tests::make_test_app_state(base, true, 15);
         let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
@@ -963,6 +1370,11 @@ mod tests {
         config.souffle_pout = true;
         config.prepend_raw = Some(r#"{"role":"system","content":"must not be injected"}"#.into());
         state
+    }
+
+    fn set_read_timeout(state: &mut Arc<AppState>, read_timeout: Duration) {
+        let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().read_timeout = read_timeout;
     }
 
     pub(super) fn request(path: &str, body: &str) -> Request {
@@ -1060,6 +1472,90 @@ mod tests {
     }
 
     #[test]
+    fn native_input_is_validated_once_with_a_four_field_probe() {
+        let state = native_state("http://127.0.0.1:1/v1");
+        let source = r#"{"input":[{"type":"message","id":"msg_full","role":"assistant","content":[],"encrypted_content":"OPAQUE","summary":[]}]}"#;
+        for (operation, top_level_passes) in [
+            (Operation::Create, 2),
+            (Operation::Compact, 1),
+            (Operation::InputTokens, 1),
+        ] {
+            let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(source).unwrap();
+            let original_input = map["input"].get().to_owned();
+            reset_validation_counts();
+            let (prepared, _) = prepare_payload(map, &state.slots[0].config, operation).unwrap();
+            assert_eq!(prepared.map["input"].get(), original_input);
+            assert_eq!(
+                validation_counts(),
+                (top_level_passes, 1, 4),
+                "operation {operation:?}: unchanged input must be probed once, retaining only type/id/role/content"
+            );
+        }
+    }
+
+    #[test]
+    fn native_item_probe_preserves_reference_policy_and_tolerates_opaque_items() {
+        let state = native_state("http://127.0.0.1:1/v1");
+        for body in [
+            r#"{"input":[{"type":"item_reference","id":"rs_old"}]}"#,
+            r#"{"input":[{"type":"item\u005freference","id":"rs_old"}]}"#,
+            r#"{"input":[{"\u0074ype":"item_reference","i\u0064":"rs_old"}]}"#,
+            r#"{"input":[{"id":"rs_old"}]}"#,
+            r#"{"input":[{"id":"rs_old","type":null}]}"#,
+        ] {
+            assert!(
+                prepare_payload(
+                    serde_json::from_str(body).unwrap(),
+                    &state.slots[0].config,
+                    Operation::Create,
+                )
+                .is_err(),
+                "reference must be rejected: {body}"
+            );
+        }
+        for body in [
+            r#"{"input":[null,7,true,"item_reference",[]]}"#,
+            r#"{"input":[{"id":"msg_full","role":"assistant","content":"complete"}]}"#,
+            r#"{"input":[{"id":"msg_full","type":null,"role":"assistant","content":[]}]}"#,
+            r#"{"input":[{"id":"rs_opaque","type":7,"encrypted_content":"OPAQUE"}]}"#,
+            r#"{"input":[{"id":"msg_full","r\u006fle":"assistant","con\u0074ent":[]}]}"#,
+        ] {
+            assert!(
+                prepare_payload(
+                    serde_json::from_str(body).unwrap(),
+                    &state.slots[0].config,
+                    Operation::Create,
+                )
+                .is_ok(),
+                "opaque/complete item must remain accepted: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_injected_stored_context_is_still_rejected() {
+        for (key, value) in [
+            ("previous_response_id", json!("resp_injected")),
+            ("conversation", json!("conv_injected")),
+            ("background", json!(true)),
+        ] {
+            let mut state = native_state("http://127.0.0.1:1/v1");
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            let config = Arc::get_mut(&mut slot.config).unwrap();
+            config.inject.insert(key.into(), value);
+            config.inject_raw = inject_to_raw(&config.inject).unwrap();
+            reset_validation_counts();
+            assert!(prepare_payload(
+                serde_json::from_str(r#"{"input":"complete history"}"#).unwrap(),
+                config,
+                Operation::Create,
+            )
+            .is_err());
+            assert_eq!(validation_counts().0, 2);
+        }
+    }
+
+    #[test]
     fn responses_preset_requires_explicit_stable_affinity() {
         let base = json!({"model":"gpt-fixture","key_env":"FIXTURE_KEY","upstream_bases":["https://example.test/v1"],"api_mode":"responses"});
         assert_eq!(
@@ -1121,6 +1617,72 @@ mod tests {
                 assert_eq!(uri.path(), expected);
                 assert_eq!(uri.query(), Some("fixture=1"));
                 assert_eq!(uri.host(), Some("example.test"));
+            }
+        }
+    }
+
+    #[test]
+    fn native_sse_complete_lines_do_not_copy_transport_bytes() {
+        let first = br#"{"type":"response.output_text.delta","#;
+        let second = br#""delta":"token"}"#;
+        for ending in ["\n", "\r", "\r\n"] {
+            let event = format!(
+                "data: {}{ending}data: {}{ending}{ending}",
+                std::str::from_utf8(first).unwrap(),
+                std::str::from_utf8(second).unwrap(),
+            );
+            let mut observation = Observation::default();
+            assert!(observation.feed(event.as_bytes(), 4096));
+            assert_eq!(
+                observation.copied_line_bytes, 0,
+                "complete {ending:?} lines must be observed directly from the input chunk"
+            );
+            assert_eq!(observation.copied_data_bytes, first.len() + second.len());
+            assert!(!observation.malformed);
+        }
+    }
+
+    #[test]
+    fn native_sse_event_data_allocation_is_reused_after_synchronous_metadata_use() {
+        let delta = br#"{"type":"response.output_text.delta","delta":"token","opaque":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"#;
+        let completed = br#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        for ending in ["\n", "\r", "\r\n"] {
+            let first = format!("data: {}{ending}{ending}", std::str::from_utf8(delta).unwrap());
+            let second = format!(
+                "data: {}{ending}{ending}",
+                std::str::from_utf8(completed).unwrap()
+            );
+            let mut observation = Observation::default();
+            assert!(observation.feed(first.as_bytes(), 4096));
+            let capacity = observation.data.capacity();
+            let pointer = observation.data.as_ptr();
+            assert!(capacity >= delta.len());
+            assert!(observation.data.is_empty());
+            assert!(!observation.feed(second.as_bytes(), 4096));
+            assert_eq!(observation.terminal, Terminal::Completed);
+            assert_eq!(observation.data.capacity(), capacity);
+            assert_eq!(observation.data.as_ptr(), pointer);
+            assert!(observation.data.is_empty());
+            assert_eq!(observation.copied_data_bytes, delta.len() + completed.len());
+        }
+    }
+
+    #[test]
+    fn native_sse_every_two_chunk_split_preserves_multiline_events() {
+        for ending in ["\n", "\r", "\r\n"] {
+            let source = format!(
+                "data: {{\"type\":\"response.output_text.delta\",{ending}data: \"delta\":\"token\"}}{ending}{ending}data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":9,\"output_tokens\":2}}}}}}{ending}{ending}"
+            );
+            for split in 0..=source.len() {
+                let mut observation = Observation::default();
+                let generated = observation.feed(&source.as_bytes()[..split], 4096);
+                let generated = observation.feed(&source.as_bytes()[split..], 4096) || generated;
+                assert!(generated, "ending {ending:?}, split {split}");
+                assert_eq!(observation.terminal, Terminal::Completed);
+                assert_eq!(observation.usage.as_ref().unwrap().prompt_tokens, Some(9));
+                assert!(!observation.malformed, "ending {ending:?}, split {split}");
+                assert!(observation.buffer.is_empty());
+                assert!(observation.data.is_empty());
             }
         }
     }
@@ -1430,6 +1992,281 @@ mod tests {
         );
         assert_eq!(state.stats.total_tokens_cached.load(Ordering::Relaxed), 6);
         assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_ready_burst_coalesces_stops_at_terminal_and_reuses_idle_timer() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let mut steps: Vec<(Bytes, Duration)> = (0..24)
+            .map(|index| {
+                (
+                    Bytes::from(format!(
+                        "data: {{\"type\":\"future.event\",\"index\":{index}}}\n\n"
+                    )),
+                    Duration::ZERO,
+                )
+            })
+            .collect();
+        let mut expected: Vec<u8> = steps
+            .iter()
+            .flat_map(|(chunk, _)| chunk.iter().copied())
+            .collect();
+        let terminal = Bytes::from_static(completed().as_bytes());
+        expected.extend_from_slice(&terminal);
+        steps.push((terminal, Duration::ZERO));
+        steps.push((
+            Bytes::from_static(b"data: {\"type\":\"future.after_terminal\"}\n\n"),
+            Duration::ZERO,
+        ));
+        let (addr, _, _, _) =
+            spawn_mock_h2_server(vec![MockUpstreamReply::StreamDelayedSchedule { steps }]).await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        // Let every upstream frame become ready before the downstream polls.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), expected.as_slice());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), expected.len() as u64);
+        assert_eq!(state.stats.total_chunks.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn native_ready_drain_does_not_wait_across_pending() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
+        );
+        let second = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n",
+        );
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first.clone(), Duration::ZERO),
+                    (second.clone(), Duration::from_millis(80)),
+                    (terminal.clone(), Duration::ZERO),
+                ],
+            },
+        ])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        let rest = axum::body::to_bytes(
+            axum::body::Body::from_stream(body),
+            4096,
+        )
+        .await
+        .unwrap();
+        let mut expected = second.to_vec();
+        expected.extend_from_slice(&terminal);
+        assert_eq!(rest.as_ref(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn native_ready_drain_preserves_fragmented_ttft_after_delayed_downstream_polling() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel",
+        );
+        let second = Bytes::from_static(b"lo\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&terminal);
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first, Duration::ZERO),
+                    (second, Duration::from_millis(60)),
+                    (terminal, Duration::ZERO),
+                ],
+            },
+        ])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), expected.as_slice());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_pinned_idle_timer_uses_exact_deadline_across_real_stalls() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let second = Bytes::from_static(b"data: {\"type\":\"future.second\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&terminal);
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first, Duration::ZERO),
+                    (second, Duration::from_millis(700)),
+                    (terminal, Duration::from_millis(1450)),
+                ],
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_read_timeout(&mut state, Duration::from_secs(2));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        reset_native_idle_timer_count();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(body.as_ref(), expected.as_slice());
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_pinned_idle_timer_times_out_a_real_stall() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first.clone(), Duration::ZERO),
+                    (terminal, Duration::from_millis(150)),
+                ],
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_read_timeout(&mut state, Duration::from_millis(40));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.semaphore.available_permits(), 20);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_eof_is_deferred_until_bytes_yield() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![MockUpstreamReply::StreamChunks {
+            chunks: vec![first.clone()],
+            delay_ms: 0,
+        }])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), first.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_reset_is_deferred_until_bytes_yield() {
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let addr = resetting_server(vec![first.clone()]).await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), first.len() as u64);
+        assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.semaphore.available_permits(), 20);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_connection_error_invalidates_on_downstream_cancellation() {
+        for drop_after_data in [false, true] {
+            let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+            let addr = goaway_server(vec![first.clone()]).await;
+            let state = native_state(&format!("http://{addr}/v1"));
+            let response = handle_chat_completions(
+                State(state.clone()),
+                request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            reset_native_invalidation_counts();
+            let mut body = response.into_body().into_data_stream();
+            assert_eq!(body.next().await.unwrap().unwrap(), first);
+            if drop_after_data {
+                drop(body);
+            } else {
+                // The connection error remains deferred until after the data frame.
+                assert!(body.next().await.unwrap().is_err());
+                assert!(body.next().await.is_none());
+                drop(body);
+            }
+            assert_eq!(
+                native_invalidation_counts(),
+                (0, 1),
+                "drop_after_data={drop_after_data}: connection failure must evict exactly once"
+            );
+            assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+            assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(state.semaphore.available_permits(), 20);
+        }
     }
 
     #[tokio::test]
