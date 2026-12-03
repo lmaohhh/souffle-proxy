@@ -168,6 +168,8 @@ thread_local! {
     static INPUT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBED_ITEM_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NATIVE_IDLE_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_STREAM_INVALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_CONNECTION_INVALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -194,6 +196,20 @@ fn native_idle_timer_count() -> usize {
 #[cfg(test)]
 fn reset_native_idle_timer_count() {
     NATIVE_IDLE_TIMERS.set(0);
+}
+
+#[cfg(test)]
+fn native_invalidation_counts() -> (usize, usize) {
+    (
+        NATIVE_STREAM_INVALIDATIONS.get(),
+        NATIVE_CONNECTION_INVALIDATIONS.get(),
+    )
+}
+
+#[cfg(test)]
+fn reset_native_invalidation_counts() {
+    NATIVE_STREAM_INVALIDATIONS.set(0);
+    NATIVE_CONNECTION_INVALIDATIONS.set(0);
 }
 
 #[derive(Default)]
@@ -1116,6 +1132,18 @@ pub(crate) async fn forward(
                     {
                         terminal.store(2, Ordering::Relaxed);
                     }
+                    if let Some(e) = post_drain_err.as_ref() {
+                        let conn_id = upstream.conn_id();
+                        if e.is_stream_scoped() {
+                            #[cfg(test)]
+                            NATIVE_STREAM_INVALIDATIONS.set(NATIVE_STREAM_INVALIDATIONS.get() + 1);
+                            preset.client.invalidate_stream_if_same(conn_id).await;
+                        } else {
+                            #[cfg(test)]
+                            NATIVE_CONNECTION_INVALIDATIONS.set(NATIVE_CONNECTION_INVALIDATIONS.get() + 1);
+                            preset.client.invalidate_if_same(conn_id).await;
+                        }
+                    }
                     yield Ok::<Bytes, std::io::Error>(out);
 
                     if malformed_during_drain {
@@ -1124,12 +1152,6 @@ pub(crate) async fn forward(
                         break;
                     }
                     if let Some(e) = post_drain_err {
-                        let conn_id = upstream.conn_id();
-                        if e.is_stream_scoped() {
-                            preset.client.invalidate_stream_if_same(conn_id).await;
-                        } else {
-                            preset.client.invalidate_if_same(conn_id).await;
-                        }
                         terminal.store(2, Ordering::Relaxed);
                         yield Err(std::io::Error::other(format!("Responses stream failed: {e}")));
                         break;
@@ -1291,6 +1313,48 @@ mod tests {
                 send.send_reset(h2::Reason::INTERNAL_ERROR);
             });
             // Drive the connection while the response task flushes data then resets.
+            let _ = connection.accept().await;
+        });
+        addr
+    }
+
+    async fn goaway_server(chunks: Vec<Bytes>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                return;
+            };
+            let Some(Ok((request, mut respond))) = connection.accept().await else {
+                return;
+            };
+            let mut body = request.into_body();
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap();
+            let Ok(mut send) = respond.send_response(response, false) else {
+                return;
+            };
+            for chunk in chunks {
+                if send.send_data(chunk, false).is_err() {
+                    return;
+                }
+            }
+            // Flush the response head and data before failing the whole connection.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                connection.accept(),
+            )
+            .await;
+            connection.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
             let _ = connection.accept().await;
         });
         addr
@@ -2168,6 +2232,41 @@ mod tests {
         assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), first.len() as u64);
         assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
         assert_eq!(state.semaphore.available_permits(), 20);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_connection_error_invalidates_on_downstream_cancellation() {
+        for drop_after_data in [false, true] {
+            let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+            let addr = goaway_server(vec![first.clone()]).await;
+            let state = native_state(&format!("http://{addr}/v1"));
+            let response = handle_chat_completions(
+                State(state.clone()),
+                request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            reset_native_invalidation_counts();
+            let mut body = response.into_body().into_data_stream();
+            assert_eq!(body.next().await.unwrap().unwrap(), first);
+            if drop_after_data {
+                drop(body);
+            } else {
+                // The connection error remains deferred until after the data frame.
+                assert!(body.next().await.unwrap().is_err());
+                assert!(body.next().await.is_none());
+                drop(body);
+            }
+            assert_eq!(
+                native_invalidation_counts(),
+                (0, 1),
+                "drop_after_data={drop_after_data}: connection failure must evict exactly once"
+            );
+            assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+            assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(state.semaphore.available_permits(), 20);
+        }
     }
 
     #[tokio::test]
