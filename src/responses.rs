@@ -167,6 +167,7 @@ thread_local! {
     static TOP_LEVEL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INPUT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBED_ITEM_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_IDLE_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -183,6 +184,16 @@ fn reset_validation_counts() {
     TOP_LEVEL_VALIDATIONS.set(0);
     INPUT_VALIDATIONS.set(0);
     PROBED_ITEM_FIELDS.set(0);
+}
+
+#[cfg(test)]
+fn native_idle_timer_count() -> usize {
+    NATIVE_IDLE_TIMERS.get()
+}
+
+#[cfg(test)]
+fn reset_native_idle_timer_count() {
+    NATIVE_IDLE_TIMERS.set(0);
 }
 
 #[derive(Default)]
@@ -741,6 +752,27 @@ impl Observation {
     }
 }
 
+
+fn observe_native_chunk(
+    observation: &mut Observation,
+    chunk: &[u8],
+    max_body_bytes: usize,
+    measure_ttft: bool,
+    token_timing: &FirstTokenTiming,
+    received_at: Instant,
+    req_id: &str,
+) {
+    let generated_delta = observation.feed(chunk, max_body_bytes);
+    if measure_ttft && generated_delta {
+        if let Some(ttft) = token_timing.record_at(received_at) {
+            log(
+                &format!("TTFT={ttft:.3}s to first generated delta"),
+                Some(req_id),
+            );
+        }
+    }
+}
+
 struct NativeStreamGuard {
     state: Arc<AppState>,
     metrics: Arc<StreamMetrics>,
@@ -975,42 +1007,177 @@ pub(crate) async fn forward(
         let _permit = permit; let _active_guard = active_guard; let _guard = guard;
         let mut observation = Observation::default();
         let measure_ttft = operation == Operation::Create;
+        const COALESCE_MAX_BYTES: usize = 32 * 1024;
+        let read_timeout = preset.config.read_timeout;
+        let throttle_reset = read_timeout >= Duration::from_secs(2);
+        let start_now = tokio::time::Instant::now();
+        #[cfg(test)]
+        NATIVE_IDLE_TIMERS.set(NATIVE_IDLE_TIMERS.get() + 1);
+        let deadline_sleep = tokio::time::sleep_until(start_now + read_timeout);
+        tokio::pin!(deadline_sleep);
+        let mut last_deadline_reset = start_now;
+        let mut last_chunk_at = start_now;
         loop {
-            let chunk = match tokio::time::timeout(preset.config.read_timeout, upstream.next()).await {
-                Ok(Some(Ok(chunk))) => chunk,
-                Ok(None) => {
+            let next_res = tokio::select! {
+                biased;
+                res = upstream.next() => Some(res),
+                () = &mut deadline_sleep => None,
+            };
+            match next_res {
+                Some(Some(Ok(first))) => {
+                    let now = tokio::time::Instant::now();
+                    last_chunk_at = now;
+                    if !throttle_reset
+                        || now.duration_since(last_deadline_reset) >= Duration::from_secs(1)
+                    {
+                        deadline_sleep.as_mut().reset(now + read_timeout);
+                        last_deadline_reset = now;
+                    }
+                    if first.is_empty() {
+                        continue;
+                    }
+
+                    let mut coalesced: Option<BytesMut> = None;
+                    let mut buffered_len = first.len();
+                    let mut malformed_during_drain = false;
+                    let mut post_drain_err = None;
+                    let mut post_drain_eof = false;
+                    observe_native_chunk(&mut observation, &first, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                    if observation.malformed {
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes"));
+                        break;
+                    }
+
+                    if observation.terminal == Terminal::Pending && buffered_len < COALESCE_MAX_BYTES {
+                        while buffered_len < COALESCE_MAX_BYTES {
+                            // Drain only frames that are ready now. Pending ends the burst
+                            // immediately; it never waits for another upstream read or timer.
+                            let ready = futures_util::future::poll_fn(|cx| {
+                                match upstream.poll_next_unpin(cx) {
+                                    std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(item)),
+                                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                                }
+                            })
+                            .await;
+                            match ready {
+                                Some(Some(Ok(extra))) => {
+                                    let now = tokio::time::Instant::now();
+                                    last_chunk_at = now;
+                                    if !throttle_reset
+                                        || now.duration_since(last_deadline_reset) >= Duration::from_secs(1)
+                                    {
+                                        deadline_sleep.as_mut().reset(now + read_timeout);
+                                        last_deadline_reset = now;
+                                    }
+                                    if extra.is_empty() {
+                                        continue;
+                                    }
+                                    observe_native_chunk(&mut observation, &extra, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                                    if observation.malformed {
+                                        malformed_during_drain = true;
+                                        break;
+                                    }
+                                    let buf = coalesced.get_or_insert_with(|| {
+                                        let mut buf = BytesMut::with_capacity(buffered_len + extra.len());
+                                        buf.extend_from_slice(&first);
+                                        buf
+                                    });
+                                    buffered_len += extra.len();
+                                    buf.extend_from_slice(&extra);
+                                    if observation.terminal != Terminal::Pending {
+                                        break;
+                                    }
+                                }
+                                Some(Some(Err(e))) => {
+                                    post_drain_err = Some(e);
+                                    break;
+                                }
+                                Some(None) => {
+                                    post_drain_eof = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+
+                    let out = coalesced.map(|buf| buf.freeze()).unwrap_or(first);
+                    metrics.chunks.fetch_add(1, Ordering::Relaxed);
+                    metrics.bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
+                    if let Some(usage) = &observation.usage {
+                        publish_sse_usage(usage, &metrics);
+                    }
+                    cached.store(observation.cached, Ordering::Relaxed);
+                    terminal.store(observation.terminal as u8, Ordering::Relaxed);
+                    if malformed_during_drain
+                        || post_drain_err.is_some()
+                        || (post_drain_eof && observation.terminal == Terminal::Pending)
+                    {
+                        terminal.store(2, Ordering::Relaxed);
+                    }
+                    yield Ok::<Bytes, std::io::Error>(out);
+
+                    if malformed_during_drain {
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes"));
+                        break;
+                    }
+                    if let Some(e) = post_drain_err {
+                        let conn_id = upstream.conn_id();
+                        if e.is_stream_scoped() {
+                            preset.client.invalidate_stream_if_same(conn_id).await;
+                        } else {
+                            preset.client.invalidate_if_same(conn_id).await;
+                        }
+                        terminal.store(2, Ordering::Relaxed);
+                        yield Err(std::io::Error::other(format!("Responses stream failed: {e}")));
+                        break;
+                    }
+                    if post_drain_eof {
+                        if observation.terminal == Terminal::Pending {
+                            terminal.store(2, Ordering::Relaxed);
+                            yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Responses stream ended before a terminal event"));
+                        }
+                        break;
+                    }
+                    if observation.terminal != Terminal::Pending {
+                        break;
+                    }
+                }
+                Some(Some(Err(e))) => {
+                    let conn_id = upstream.conn_id();
+                    if e.is_stream_scoped() {
+                        preset.client.invalidate_stream_if_same(conn_id).await;
+                    } else {
+                        preset.client.invalidate_if_same(conn_id).await;
+                    }
+                    terminal.store(2, Ordering::Relaxed);
+                    yield Err(std::io::Error::other(format!("Responses stream failed: {e}")));
+                    break;
+                }
+                Some(None) => {
                     if observation.terminal == Terminal::Pending {
                         terminal.store(2, Ordering::Relaxed);
                         yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Responses stream ended before a terminal event"));
                     }
                     break;
                 }
-                Ok(Some(Err(e))) => {
-                    let conn_id = upstream.conn_id();
-                    if e.is_stream_scoped() { preset.client.invalidate_stream_if_same(conn_id).await; }
-                    else { preset.client.invalidate_if_same(conn_id).await; }
+                None => {
+                    let exact_deadline = last_chunk_at + read_timeout;
+                    let now = tokio::time::Instant::now();
+                    if now < exact_deadline {
+                        // A throttled reset may leave the old deadline armed. Extend
+                        // it to the exact activity deadline instead of firing early.
+                        deadline_sleep.as_mut().reset(exact_deadline);
+                        last_deadline_reset = now;
+                        continue;
+                    }
                     terminal.store(2, Ordering::Relaxed);
-                    yield Err(std::io::Error::other(format!("Responses stream failed: {e}"))); break;
-                }
-                Err(_) => { terminal.store(2, Ordering::Relaxed); yield Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Responses stream idle timeout")); break; }
-            };
-            let received_at = Instant::now();
-            let generated_delta = observation.feed(&chunk, preset.config.max_body_bytes);
-            if measure_ttft && generated_delta {
-                if let Some(ttft) = token_timing.record_at(received_at) {
-                    log(
-                        &format!("TTFT={ttft:.3}s to first generated delta"),
-                        Some(&req_id),
-                    );
+                    yield Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Responses stream idle timeout"));
+                    break;
                 }
             }
-            if observation.malformed { terminal.store(2, Ordering::Relaxed); yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes")); break; }
-            metrics.chunks.fetch_add(1, Ordering::Relaxed); metrics.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            if let Some(usage) = &observation.usage { publish_sse_usage(usage, &metrics); }
-            cached.store(observation.cached, Ordering::Relaxed);
-            terminal.store(observation.terminal as u8, Ordering::Relaxed);
-            yield Ok::<Bytes, std::io::Error>(chunk);
-            if observation.terminal != Terminal::Pending { break; }
         }
     };
     let mut response = Response::new(Body::from_stream(body));
@@ -1089,6 +1256,46 @@ mod tests {
         (addr, captured)
     }
 
+    async fn resetting_server(chunks: Vec<Bytes>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut connection) = h2::server::handshake(tcp).await else {
+                return;
+            };
+            let Some(Ok((request, mut respond))) = connection.accept().await else {
+                return;
+            };
+            let mut body = request.into_body();
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(())
+                .unwrap();
+            tokio::spawn(async move {
+                let Ok(mut send) = respond.send_response(response, false) else {
+                    return;
+                };
+                for chunk in chunks {
+                    if send.send_data(chunk, false).is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                send.send_reset(h2::Reason::INTERNAL_ERROR);
+            });
+            // Drive the connection while the response task flushes data then resets.
+            let _ = connection.accept().await;
+        });
+        addr
+    }
+
     pub(super) fn native_state(base: &str) -> Arc<AppState> {
         let mut state = crate::tests::make_test_app_state(base, true, 15);
         let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
@@ -1099,6 +1306,11 @@ mod tests {
         config.souffle_pout = true;
         config.prepend_raw = Some(r#"{"role":"system","content":"must not be injected"}"#.into());
         state
+    }
+
+    fn set_read_timeout(state: &mut Arc<AppState>, read_timeout: Duration) {
+        let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().read_timeout = read_timeout;
     }
 
     pub(super) fn request(path: &str, body: &str) -> Request {
@@ -1716,6 +1928,246 @@ mod tests {
         );
         assert_eq!(state.stats.total_tokens_cached.load(Ordering::Relaxed), 6);
         assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_ready_burst_coalesces_stops_at_terminal_and_reuses_idle_timer() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let mut steps: Vec<(Bytes, Duration)> = (0..24)
+            .map(|index| {
+                (
+                    Bytes::from(format!(
+                        "data: {{\"type\":\"future.event\",\"index\":{index}}}\n\n"
+                    )),
+                    Duration::ZERO,
+                )
+            })
+            .collect();
+        let mut expected: Vec<u8> = steps
+            .iter()
+            .flat_map(|(chunk, _)| chunk.iter().copied())
+            .collect();
+        let terminal = Bytes::from_static(completed().as_bytes());
+        expected.extend_from_slice(&terminal);
+        steps.push((terminal, Duration::ZERO));
+        steps.push((
+            Bytes::from_static(b"data: {\"type\":\"future.after_terminal\"}\n\n"),
+            Duration::ZERO,
+        ));
+        let (addr, _, _, _) =
+            spawn_mock_h2_server(vec![MockUpstreamReply::StreamDelayedSchedule { steps }]).await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        // Let every upstream frame become ready before the downstream polls.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), expected.as_slice());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), expected.len() as u64);
+        assert_eq!(state.stats.total_chunks.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn native_ready_drain_does_not_wait_across_pending() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
+        );
+        let second = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n",
+        );
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first.clone(), Duration::ZERO),
+                    (second.clone(), Duration::from_millis(80)),
+                    (terminal.clone(), Duration::ZERO),
+                ],
+            },
+        ])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        let rest = axum::body::to_bytes(
+            axum::body::Body::from_stream(body),
+            4096,
+        )
+        .await
+        .unwrap();
+        let mut expected = second.to_vec();
+        expected.extend_from_slice(&terminal);
+        assert_eq!(rest.as_ref(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn native_ready_drain_preserves_fragmented_ttft_after_delayed_downstream_polling() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel",
+        );
+        let second = Bytes::from_static(b"lo\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&terminal);
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first, Duration::ZERO),
+                    (second, Duration::from_millis(60)),
+                    (terminal, Duration::ZERO),
+                ],
+            },
+        ])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), expected.as_slice());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_pinned_idle_timer_uses_exact_deadline_across_real_stalls() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let second = Bytes::from_static(b"data: {\"type\":\"future.second\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&terminal);
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first, Duration::ZERO),
+                    (second, Duration::from_millis(700)),
+                    (terminal, Duration::from_millis(1450)),
+                ],
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_read_timeout(&mut state, Duration::from_secs(2));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        reset_native_idle_timer_count();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(body.as_ref(), expected.as_slice());
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_pinned_idle_timer_times_out_a_real_stall() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (first.clone(), Duration::ZERO),
+                    (terminal, Duration::from_millis(150)),
+                ],
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_read_timeout(&mut state, Duration::from_millis(40));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.semaphore.available_permits(), 20);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_eof_is_deferred_until_bytes_yield() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let (addr, _, _, _) = spawn_mock_h2_server(vec![MockUpstreamReply::StreamChunks {
+            chunks: vec![first.clone()],
+            delay_ms: 0,
+        }])
+        .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), first.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn native_post_drain_reset_is_deferred_until_bytes_yield() {
+        let first = Bytes::from_static(b"data: {\"type\":\"future.first\"}\n\n");
+        let addr = resetting_server(vec![first.clone()]).await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reset_native_idle_timer_count();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(native_idle_timer_count(), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.total_bytes.load(Ordering::Relaxed), first.len() as u64);
+        assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(state.semaphore.available_permits(), 20);
     }
 
     #[tokio::test]
