@@ -1465,6 +1465,17 @@ impl UpstreamClient {
         }
     }
 
+    /// Handle cancellation of the outer response-header wait. Dropping that future
+    /// already drops an H3 attempt and its stream; closing the pooled QUIC connection
+    /// would also kill healthy siblings and could evict a replacement connection.
+    /// H2 retains the existing wedged-connection recovery behavior.
+    pub async fn invalidate_response_header_timeout(&self) {
+        match self {
+            Self::H2(c) => c.invalidate_connection().await,
+            Self::H3(_) => {}
+        }
+    }
+
     pub async fn invalidate_if_same(&self, conn_id: u64) {
         match self {
             Self::H2(c) => c.invalidate_if_same(conn_id).await,
