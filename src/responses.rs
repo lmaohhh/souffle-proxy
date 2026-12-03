@@ -162,7 +162,87 @@ fn object_field(
     }
 }
 
-fn reject_stored_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
+#[cfg(test)]
+thread_local! {
+    static TOP_LEVEL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INPUT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROBED_ITEM_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn validation_counts() -> (usize, usize, usize) {
+    (
+        TOP_LEVEL_VALIDATIONS.get(),
+        INPUT_VALIDATIONS.get(),
+        PROBED_ITEM_FIELDS.get(),
+    )
+}
+
+#[cfg(test)]
+fn reset_validation_counts() {
+    TOP_LEVEL_VALIDATIONS.set(0);
+    INPUT_VALIDATIONS.set(0);
+    PROBED_ITEM_FIELDS.set(0);
+}
+
+#[derive(Default)]
+struct ItemProbe {
+    kind: Option<Value>,
+    id: bool,
+    role: bool,
+    content: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ItemProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ItemProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Responses input item")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<ItemProbe, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut probe = ItemProbe::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => probe.kind = map.next_value()?,
+                        "id" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.id = true;
+                        }
+                        "role" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.role = true;
+                        }
+                        "content" => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            probe.content = true;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(probe)
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
+}
+
+fn reject_top_level_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
+    #[cfg(test)]
+    TOP_LEVEL_VALIDATIONS.set(TOP_LEVEL_VALIDATIONS.get() + 1);
     for key in ["previous_response_id", "conversation"] {
         if map.get(key).is_some_and(|v| v.get().trim() != "null") {
             return Err(format!("Stateless Responses does not support '{key}'; replay the complete input history instead"));
@@ -174,23 +254,33 @@ fn reject_stored_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), St
     {
         return Err("Stateless Responses does not support background execution".into());
     }
+    Ok(())
+}
+
+fn reject_input_references(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
     if let Some(input) = map.get("input") {
         if input.get().trim_start().starts_with('[') {
+            #[cfg(test)]
+            INPUT_VALIDATIONS.set(INPUT_VALIDATIONS.get() + 1);
             let items: Vec<&RawValue> =
                 serde_json::from_str(input.get()).map_err(|e| format!("Invalid input: {e}"))?;
             for item in items {
-                if let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(item.get())
-                {
-                    let explicit_reference = fields
-                        .get("type")
-                        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
-                        .as_deref()
+                if let Ok(probe) = serde_json::from_str::<ItemProbe>(item.get()) {
+                    #[cfg(test)]
+                    PROBED_ITEM_FIELDS.set(
+                        PROBED_ITEM_FIELDS.get()
+                            + usize::from(probe.kind.is_some())
+                            + usize::from(probe.id)
+                            + usize::from(probe.role)
+                            + usize::from(probe.content),
+                    );
+                    let explicit_reference = probe.kind.as_ref().and_then(Value::as_str)
                         == Some("item_reference");
                     // ItemReference.type is optional. A complete implicit
                     // message may also have an id, so retain role/content items.
-                    let implicit_reference = fields.contains_key("id")
-                        && fields.get("type").is_none_or(|v| v.get().trim() == "null")
-                        && !(fields.contains_key("role") && fields.contains_key("content"));
+                    let implicit_reference = probe.id
+                        && probe.kind.is_none()
+                        && !(probe.role && probe.content);
                     if explicit_reference || implicit_reference {
                         return Err("Stateless Responses cannot resolve item_reference; send the complete item".into());
                     }
@@ -249,7 +339,8 @@ fn prepare_payload(
     }
     // Validate the caller before injection as well: never erase an unsupported
     // ID continuation and accidentally generate without its promised context.
-    reject_stored_context(&map)?;
+    reject_top_level_context(&map)?;
+    reject_input_references(&map)?;
     let mut reasoning = if operation == Operation::Create {
         object_field(&map, "reasoning")?
     } else {
@@ -302,7 +393,9 @@ fn prepare_payload(
         map.insert("include".into(), raw(json!(include)));
         map.insert("store".into(), raw(json!(false)));
     }
-    reject_stored_context(&map)?;
+    if operation == Operation::Create {
+        reject_top_level_context(&map)?;
+    }
     map.insert("model".into(), config.models_raw[0].clone());
     Ok((
         UpstreamPayload {
@@ -1057,6 +1150,90 @@ mod tests {
             Operation::Create
         )
         .is_ok());
+    }
+
+    #[test]
+    fn native_input_is_validated_once_with_a_four_field_probe() {
+        let state = native_state("http://127.0.0.1:1/v1");
+        let source = r#"{"input":[{"type":"message","id":"msg_full","role":"assistant","content":[],"encrypted_content":"OPAQUE","summary":[]}]}"#;
+        for (operation, top_level_passes) in [
+            (Operation::Create, 2),
+            (Operation::Compact, 1),
+            (Operation::InputTokens, 1),
+        ] {
+            let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(source).unwrap();
+            let original_input = map["input"].get().to_owned();
+            reset_validation_counts();
+            let (prepared, _) = prepare_payload(map, &state.slots[0].config, operation).unwrap();
+            assert_eq!(prepared.map["input"].get(), original_input);
+            assert_eq!(
+                validation_counts(),
+                (top_level_passes, 1, 4),
+                "operation {operation:?}: unchanged input must be probed once, retaining only type/id/role/content"
+            );
+        }
+    }
+
+    #[test]
+    fn native_item_probe_preserves_reference_policy_and_tolerates_opaque_items() {
+        let state = native_state("http://127.0.0.1:1/v1");
+        for body in [
+            r#"{"input":[{"type":"item_reference","id":"rs_old"}]}"#,
+            r#"{"input":[{"type":"item\u005freference","id":"rs_old"}]}"#,
+            r#"{"input":[{"\u0074ype":"item_reference","i\u0064":"rs_old"}]}"#,
+            r#"{"input":[{"id":"rs_old"}]}"#,
+            r#"{"input":[{"id":"rs_old","type":null}]}"#,
+        ] {
+            assert!(
+                prepare_payload(
+                    serde_json::from_str(body).unwrap(),
+                    &state.slots[0].config,
+                    Operation::Create,
+                )
+                .is_err(),
+                "reference must be rejected: {body}"
+            );
+        }
+        for body in [
+            r#"{"input":[null,7,true,"item_reference",[]]}"#,
+            r#"{"input":[{"id":"msg_full","role":"assistant","content":"complete"}]}"#,
+            r#"{"input":[{"id":"msg_full","type":null,"role":"assistant","content":[]}]}"#,
+            r#"{"input":[{"id":"rs_opaque","type":7,"encrypted_content":"OPAQUE"}]}"#,
+            r#"{"input":[{"id":"msg_full","r\u006fle":"assistant","con\u0074ent":[]}]}"#,
+        ] {
+            assert!(
+                prepare_payload(
+                    serde_json::from_str(body).unwrap(),
+                    &state.slots[0].config,
+                    Operation::Create,
+                )
+                .is_ok(),
+                "opaque/complete item must remain accepted: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_injected_stored_context_is_still_rejected() {
+        for (key, value) in [
+            ("previous_response_id", json!("resp_injected")),
+            ("conversation", json!("conv_injected")),
+            ("background", json!(true)),
+        ] {
+            let mut state = native_state("http://127.0.0.1:1/v1");
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            let config = Arc::get_mut(&mut slot.config).unwrap();
+            config.inject.insert(key.into(), value);
+            config.inject_raw = inject_to_raw(&config.inject).unwrap();
+            reset_validation_counts();
+            assert!(prepare_payload(
+                serde_json::from_str(r#"{"input":"complete history"}"#).unwrap(),
+                config,
+                Operation::Create,
+            )
+            .is_err());
+            assert_eq!(validation_counts().0, 2);
+        }
     }
 
     #[test]
