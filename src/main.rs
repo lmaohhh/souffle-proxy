@@ -1974,6 +1974,15 @@ const ERROR_BODY_CAP: usize = 64 * 1024;
 /// A stalled upstream that already sent error headers must not hang the request.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn response_content_length_hint(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<usize>()
+        .ok()
+}
+
 async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let req_id = format!("{:08x}", fastrand::u32(..));
     let t_start = Instant::now();
@@ -3793,10 +3802,14 @@ async fn dispatch_upstream(
             match send_res {
                 Ok(Ok(response)) => {
                     let status = response.status.as_u16();
+                    let content_length_hint = response_content_length_hint(&response.headers);
                     if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
                         let err_preview = match tokio::time::timeout(
                             ERROR_BODY_TIMEOUT,
-                            response.body.read_full_limited(ERROR_BODY_CAP),
+                            response
+                                .body
+                                .with_content_length_hint(content_length_hint)
+                                .read_full_limited(ERROR_BODY_CAP),
                         )
                         .await
                         {
@@ -3829,7 +3842,7 @@ async fn dispatch_upstream(
                     return responses::forward(
                         response.status,
                         response.headers,
-                        response.body,
+                        response.body.with_content_length_hint(content_length_hint),
                         state.clone(),
                         preset.clone(),
                         options.operation,
@@ -3873,6 +3886,7 @@ async fn dispatch_upstream(
                 let conn_id = upstream_resp.conn_id;
                 let status = upstream_resp.status;
                 let status_u16 = status.as_u16();
+                let content_length_hint = response_content_length_hint(&upstream_resp.headers);
                 let header_latency = t_dispatch.elapsed().as_secs_f64();
 
                 // Retryable upstream statuses. Matches the Python shim's set:
@@ -3881,7 +3895,10 @@ async fn dispatch_upstream(
                 if is_retryable_upstream_status(status_u16) && attempt < max_retry - 1 {
                     let err_preview = match tokio::time::timeout(
                         ERROR_BODY_TIMEOUT,
-                        upstream_resp.body.read_full_limited(ERROR_BODY_CAP),
+                        upstream_resp
+                            .body
+                            .with_content_length_hint(content_length_hint)
+                            .read_full_limited(ERROR_BODY_CAP),
                     )
                     .await
                     {
@@ -3909,7 +3926,10 @@ async fn dispatch_upstream(
                 if status_u16 >= 400 {
                     let err_body = tokio::time::timeout(
                         ERROR_BODY_TIMEOUT,
-                        upstream_resp.body.read_full_limited(ERROR_BODY_CAP),
+                        upstream_resp
+                            .body
+                            .with_content_length_hint(content_length_hint)
+                            .read_full_limited(ERROR_BODY_CAP),
                     )
                     .await
                     .ok()
@@ -4286,6 +4306,7 @@ async fn dispatch_upstream(
                         preset.config.read_timeout,
                         upstream_resp
                             .body
+                            .with_content_length_hint(content_length_hint)
                             .read_full_limited_checked(preset.config.max_body_bytes),
                     )
                     .await
@@ -6057,6 +6078,21 @@ async fn main() {
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[test]
+    fn response_content_length_hint_rejects_missing_and_invalid_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(response_content_length_hint(&headers), None);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
+        assert_eq!(response_content_length_hint(&headers), Some(4096));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("12x"));
+        assert_eq!(response_content_length_hint(&headers), None);
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(response_content_length_hint(&headers), None);
+    }
 
     fn sse_reasoning_delta(payload: &str) -> String {
         format!(
