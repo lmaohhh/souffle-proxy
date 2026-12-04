@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -305,6 +306,7 @@ enum BodyStreamInner {
 
 pub struct BodyStream {
     inner: BodyStreamInner,
+    prefetched: VecDeque<Result<Bytes, UpstreamError>>,
     conn_id: u64,
     content_length_hint: Option<usize>,
 }
@@ -315,6 +317,7 @@ impl BodyStream {
             inner: BodyStreamInner::H2 { recv, last_goaway },
             conn_id,
             content_length_hint: None,
+            prefetched: VecDeque::new(),
         }
     }
 
@@ -330,6 +333,7 @@ impl BodyStream {
             },
             conn_id,
             content_length_hint: None,
+            prefetched: VecDeque::new(),
         }
     }
 
@@ -341,12 +345,32 @@ impl BodyStream {
             ),
             conn_id: 0,
             content_length_hint: None,
+            prefetched: VecDeque::new(),
         }
     }
 
     pub fn with_content_length_hint(mut self, hint: Option<usize>) -> Self {
         self.content_length_hint = hint;
         self
+    }
+
+    pub(crate) fn prepend_buffered(
+        &mut self,
+        chunks: Vec<Bytes>,
+        trailing_error: Option<UpstreamError>,
+    ) {
+        let mut prefetched =
+            VecDeque::with_capacity(chunks.len() + usize::from(trailing_error.is_some()));
+        prefetched.extend(chunks.into_iter().map(Ok));
+        if let Some(error) = trailing_error {
+            prefetched.push_back(Err(error));
+        }
+        prefetched.append(&mut self.prefetched);
+        self.prefetched = prefetched;
+    }
+
+    pub(crate) fn prefetched_len(&self) -> usize {
+        self.prefetched.len()
     }
 
     pub fn conn_id(&self) -> u64 {
@@ -428,6 +452,9 @@ impl Stream for BodyStream {
     type Item = Result<Bytes, UpstreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.prefetched.pop_front() {
+            return Poll::Ready(Some(chunk));
+        }
         match &mut self.inner {
             BodyStreamInner::H2 { recv, last_goaway } => {
                 match recv.poll_data(cx) {

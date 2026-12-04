@@ -609,9 +609,27 @@ fn has_generated_delta(value: &Value) -> bool {
     matches!(value, Value::String(text) if !text.is_empty())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryBoundary {
+    GeneratedDelta,
+    ResponseFailed,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreflightResult {
+    ResponseFailedBeforeDelta,
+    PrefixLimit,
+    Continue,
+    TimedOut,
+}
+
+const CREATE_RETRY_PREFIX_MAX_BYTES: usize = 32 * 1024;
+
 #[derive(Default)]
 struct Observation {
     terminal: Terminal,
+    retry_boundary: Option<RetryBoundary>,
     usage: Option<UsageStats>,
     cached: u64,
     buffer: BytesMut,
@@ -637,6 +655,32 @@ impl Observation {
                 .as_deref()
                 .is_some_and(|kind| kind.starts_with("response.") && kind.ends_with(".delta"))
             && value.delta.as_ref().is_some_and(has_generated_delta);
+        if self.retry_boundary.is_none() {
+            self.retry_boundary = if generated_delta {
+                Some(RetryBoundary::GeneratedDelta)
+            } else if event && value.kind.as_deref() == Some("response.failed") {
+                Some(RetryBoundary::ResponseFailed)
+            } else if event
+                && matches!(
+                    value.kind.as_deref(),
+                    Some(
+                        "response.completed"
+                            | "completed"
+                            | "message_stop"
+                            | "response.incomplete"
+                            | "response.cancelled"
+                            | "error"
+                            | "failed"
+                            | "incomplete"
+                            | "cancelled"
+                    )
+                )
+            {
+                Some(RetryBoundary::Terminal)
+            } else {
+                None
+            };
+        }
         let terminal = if event {
             value.kind.as_deref()
         } else {
@@ -780,11 +824,73 @@ fn observe_native_chunk(
 ) {
     let generated_delta = observation.feed(chunk, max_body_bytes);
     if measure_ttft && generated_delta {
-        if let Some(ttft) = token_timing.record_at(received_at) {
+        let _ = token_timing.record_at(received_at);
+        if let Some(ttft) = token_timing.log_once() {
             log(
                 &format!("TTFT={ttft:.3}s to first generated delta"),
                 Some(req_id),
             );
+        }
+    }
+}
+
+/// Hold only the initial SSE prefix, capped at 32 KiB, until a generated
+/// delta or terminal event decides whether retry is safe. No cutoff recovery.
+pub(crate) async fn preflight_create_stream(
+    upstream: &mut BodyStream,
+    max_body_bytes: usize,
+    read_timeout: Duration,
+    token_timing: &FirstTokenTiming,
+) -> PreflightResult {
+    let prefix_limit = CREATE_RETRY_PREFIX_MAX_BYTES.min(max_body_bytes);
+    let mut buffered = Vec::new();
+    let mut buffered_bytes = 0usize;
+    let mut observation = Observation::default();
+    loop {
+        match tokio::time::timeout(read_timeout, upstream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                let received_at = Instant::now();
+                observation.feed(&chunk, max_body_bytes);
+                if observation.retry_boundary == Some(RetryBoundary::GeneratedDelta) {
+                    let _ = token_timing.record_at(received_at);
+                }
+                buffered.push(chunk);
+                match observation.retry_boundary {
+                    Some(RetryBoundary::ResponseFailed) => {
+                        upstream.prepend_buffered(buffered, None);
+                        return PreflightResult::ResponseFailedBeforeDelta;
+                    }
+                    Some(RetryBoundary::GeneratedDelta | RetryBoundary::Terminal) => {
+                        upstream.prepend_buffered(buffered, None);
+                        return PreflightResult::Continue;
+                    }
+                    None => {}
+                }
+                if observation.malformed {
+                    upstream.prepend_buffered(buffered, None);
+                    return PreflightResult::Continue;
+                }
+                if buffered_bytes >= prefix_limit {
+                    upstream.prepend_buffered(buffered, None);
+                    return PreflightResult::PrefixLimit;
+                }
+            }
+            Ok(Some(Err(error))) => {
+                upstream.prepend_buffered(buffered, Some(error));
+                return PreflightResult::Continue;
+            }
+            Ok(None) => {
+                upstream.prepend_buffered(buffered, None);
+                return PreflightResult::Continue;
+            }
+            Err(_) => {
+                upstream.prepend_buffered(buffered, None);
+                return PreflightResult::TimedOut;
+            }
         }
     }
 }
@@ -896,6 +1002,7 @@ pub(crate) async fn forward(
     start: Instant,
     permit: OwnedSemaphorePermit,
     active_guard: ActiveRequestGuard,
+    preflight_timed_out: bool,
 ) -> Response {
     if !status.is_success() {
         let _permit = permit;
@@ -1033,14 +1140,31 @@ pub(crate) async fn forward(
         tokio::pin!(deadline_sleep);
         let mut last_deadline_reset = start_now;
         let mut last_chunk_at = start_now;
+        let mut prefetched_chunks_remaining = if preflight_timed_out {
+            upstream.prefetched_len()
+        } else {
+            0
+        };
         loop {
-            let next_res = tokio::select! {
-                biased;
-                res = upstream.next() => Some(res),
-                () = &mut deadline_sleep => None,
+            if preflight_timed_out && prefetched_chunks_remaining == 0 {
+                terminal.store(2, Ordering::Relaxed);
+                yield Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Responses stream idle timeout"));
+                break;
+            }
+            let next_res = if preflight_timed_out {
+                Some(upstream.next().await)
+            } else {
+                tokio::select! {
+                    biased;
+                    res = upstream.next() => Some(res),
+                    () = &mut deadline_sleep => None,
+                }
             };
             match next_res {
                 Some(Some(Ok(first))) => {
+                    if preflight_timed_out {
+                        prefetched_chunks_remaining = prefetched_chunks_remaining.saturating_sub(1);
+                    }
                     let now = tokio::time::Instant::now();
                     last_chunk_at = now;
                     if !throttle_reset
@@ -1065,7 +1189,10 @@ pub(crate) async fn forward(
                         break;
                     }
 
-                    if observation.terminal == Terminal::Pending && buffered_len < COALESCE_MAX_BYTES {
+                    if !preflight_timed_out
+                        && observation.terminal == Terminal::Pending
+                        && buffered_len < COALESCE_MAX_BYTES
+                    {
                         while buffered_len < COALESCE_MAX_BYTES {
                             // Drain only frames that are ready now. Pending ends the burst
                             // immediately; it never waits for another upstream read or timer.
@@ -1375,6 +1502,11 @@ mod tests {
     fn set_read_timeout(state: &mut Arc<AppState>, read_timeout: Duration) {
         let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
         Arc::get_mut(&mut slot.config).unwrap().read_timeout = read_timeout;
+    }
+
+    fn set_max_retry(state: &mut Arc<AppState>, max_retry: usize) {
+        let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().max_retry = max_retry;
     }
 
     pub(super) fn request(path: &str, body: &str) -> Request {
@@ -2102,17 +2234,24 @@ mod tests {
         ])
         .await;
         let state = native_state(&format!("http://{addr}/v1"));
+        let started = Instant::now();
         let response = handle_chat_completions(
             State(state.clone()),
             request("/v1/responses", r#"{"input":"hello","stream":true}"#),
         )
         .await;
+        let response_ready_us = started.elapsed().as_micros() as u64;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let mut body = response.into_body().into_data_stream();
         assert_eq!(body.next().await.unwrap().unwrap().as_ref(), expected.as_slice());
         assert!(body.next().await.is_none());
         drop(body);
         assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 1);
+        let measured_ttft_us = state.stats.total_ttft_us.load(Ordering::Relaxed);
+        assert!(
+            measured_ttft_us <= response_ready_us + 20_000,
+            "TTFT {measured_ttft_us}us should precede response handoff at {response_ready_us}us"
+        );
         assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
     }
 
@@ -2315,10 +2454,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_failed_before_first_generated_delta_retries_with_existing_budget() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+
+        let failed = Bytes::from_static(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"provider_specific_unknown\",\"message\":\"transient failure\"}}}\n\n",
+        );
+        let completed = Bytes::from_static(completed().as_bytes());
+        let (addr, attempts, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamChunks {
+                chunks: vec![failed],
+                delay_ms: 0,
+            },
+            MockUpstreamReply::StreamChunks {
+                chunks: vec![completed.clone()],
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_max_retry(&mut state, 2);
+
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), completed.as_ref());
+        assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn native_response_failed_is_forwarded_when_attempt_budget_is_exhausted() {
+        let failed = Bytes::from_static(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}\n\n",
+        );
+        let (addr, captured) = server(Reply {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream")],
+            chunks: vec![failed.clone()],
+        })
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_max_retry(&mut state, 1);
+
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            failed
+        );
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn native_retry_prefix_limit_releases_stream_without_replaying() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+
+        let mut prefix = Vec::new();
+        while prefix.len() <= 32 * 1024 {
+            prefix.extend_from_slice(b": pre-token metadata\n\n");
+        }
+        let prefix = Bytes::from(prefix);
+        let failed = Bytes::from_static(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}\n\n",
+        );
+        let (addr, attempts, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamChunks {
+                chunks: vec![prefix.clone(), failed.clone()],
+                delay_ms: 0,
+            },
+            MockUpstreamReply::StreamChunks {
+                chunks: vec![Bytes::from_static(completed().as_bytes())],
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_max_retry(&mut state, 2);
+
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(&failed);
+        assert_eq!(body.as_ref(), expected.as_slice());
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn native_incomplete_before_first_generated_delta_is_not_retried() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+
+        let incomplete = Bytes::from_static(
+            b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n",
+        );
+        let (addr, attempts, _, _) = spawn_mock_h2_server(vec![
+            MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![(incomplete.clone(), Duration::from_millis(75))],
+            },
+            MockUpstreamReply::StreamChunks {
+                chunks: vec![Bytes::from_static(completed().as_bytes())],
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut state = native_state(&format!("http://{addr}/v1"));
+        set_max_retry(&mut state, 2);
+        let started = Instant::now();
+
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            incomplete
+        );
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn native_stream_releases_prefix_at_first_generated_delta_before_completion() {
+        use crate::tests::{spawn_mock_h2_server, MockUpstreamReply};
+
+        let metadata = Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n");
+        let delta = Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n",
+        );
+        let terminal = Bytes::from_static(completed().as_bytes());
+        let (addr, attempts, _, _) =
+            spawn_mock_h2_server(vec![MockUpstreamReply::StreamDelayedSchedule {
+                steps: vec![
+                    (metadata.clone(), Duration::ZERO),
+                    (delta.clone(), Duration::from_millis(75)),
+                    (terminal.clone(), Duration::from_millis(350)),
+                ],
+            }])
+            .await;
+        let state = native_state(&format!("http://{addr}/v1"));
+        let started = Instant::now();
+
+        let response = handle_chat_completions(
+            State(state.clone()),
+            request("/v1/responses", r#"{"input":"hello","stream":true}"#),
+        )
+        .await;
+        let header_delay = started.elapsed();
+        assert!(
+            header_delay >= Duration::from_millis(50),
+            "proxy returned before observing the first generated delta"
+        );
+        assert!(
+            header_delay < Duration::from_millis(250),
+            "proxy waited for terminal completion instead of releasing at first generated delta"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let mut expected = metadata.to_vec();
+        expected.extend_from_slice(&delta);
+        expected.extend_from_slice(&terminal);
+        assert_eq!(body.as_ref(), expected.as_slice());
+        assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn native_failed_incomplete_and_error_terminals_are_forwarded_but_not_successes() {
         for kind in ["response.failed", "response.incomplete", "error"] {
             let wire=format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\nevent: {kind}\ndata: {{\"type\":\"{kind}\",\"response\":{{\"status\":\"failed\"}}}}\n\n");
-            let (addr, _) = server(Reply {
+            let (addr, captured) = server(Reply {
                 status: 200,
                 headers: vec![("content-type", "text/event-stream")],
                 chunks: vec![Bytes::from(wire.clone())],
@@ -2336,6 +2664,7 @@ mod tests {
                     .unwrap(),
                 wire
             );
+            assert_eq!(captured.lock().unwrap().len(), 1, "do not replay after a generated delta");
             assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 0);
             assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
             assert_eq!(state.stats.ttft_samples.load(Ordering::Relaxed), 0);

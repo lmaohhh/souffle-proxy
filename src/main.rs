@@ -979,6 +979,7 @@ struct FirstTokenTiming {
     request_started: Instant,
     first_token_us: AtomicU64,
     committed: AtomicBool,
+    logged: AtomicBool,
 }
 
 impl FirstTokenTiming {
@@ -989,6 +990,7 @@ impl FirstTokenTiming {
             request_started,
             first_token_us: AtomicU64::new(Self::UNRECORDED),
             committed: AtomicBool::new(false),
+            logged: AtomicBool::new(false),
         }
     }
 
@@ -1032,6 +1034,14 @@ impl FirstTokenTiming {
             0.0
         } else {
             elapsed_us as f64 / 1_000_000.0
+        }
+    }
+
+    fn log_once(&self) -> Option<f64> {
+        if !self.recorded() || self.logged.swap(true, Ordering::Relaxed) {
+            None
+        } else {
+            Some(self.seconds())
         }
     }
 }
@@ -3694,9 +3704,9 @@ async fn dispatch_upstream(
     const MAX_FREE_RETRIES: u32 = 8;
     let mut free_retries: u32 = 0;
 
-    // Native Responses only retries explicit retryable HTTP statuses. A transport
-    // failure after dispatch is ambiguous: the generation or hosted tools may
-    // already have run, so those failures remain non-retryable on this path.
+    // Native Responses retries explicit HTTP statuses, plus a stream create
+    // response.failed only before its first generated delta. Transport failures
+    // after dispatch remain ambiguous and are not replayed on this path.
     while attempt < max_retry {
         let t_dispatch = Instant::now();
         if attempt > 0 && model_patch_possible {
@@ -3857,7 +3867,7 @@ async fn dispatch_upstream(
         // semantics. Nothing below this branch may inspect or replay them as chat.
         if options.operation.native() {
             match send_res {
-                Ok(Ok(response)) => {
+                Ok(Ok(mut response)) => {
                     let status = response.status.as_u16();
                     let content_length_hint = response_content_length_hint(&response.headers);
                     if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
@@ -3896,6 +3906,56 @@ async fn dispatch_upstream(
                     }
                     let header_latency = t_dispatch.elapsed().as_secs_f64();
                     let token_timing = Arc::new(FirstTokenTiming::new(t_start));
+                    let mut preflight_timed_out = false;
+                    if options.operation == responses::Operation::Create
+                        && is_stream
+                        && response.status.is_success()
+                        && response
+                            .headers
+                            .get(header::CONTENT_ENCODING)
+                            .is_none_or(|value| value.as_bytes() == b"identity")
+                    {
+                        let preflight = responses::preflight_create_stream(
+                            &mut response.body,
+                            preset.config.max_body_bytes,
+                            preset.config.read_timeout,
+                            token_timing.as_ref(),
+                        )
+                        .await;
+                        match preflight {
+                            responses::PreflightResult::ResponseFailedBeforeDelta
+                                if attempt < max_retry - 1 =>
+                            {
+                                let delay = retry_delay(attempt);
+                                log(
+                                    &format!(
+                                        "Native Responses response.failed before first generated delta; auto-retry attempt {}/{} in {:.1}s...",
+                                        attempt + 2,
+                                        max_retry,
+                                        delay.as_secs_f64()
+                                    ),
+                                    Some(&req_id),
+                                );
+                                tokio::time::sleep(delay).await;
+                                attempt += 1;
+                                continue;
+                            }
+                            responses::PreflightResult::PrefixLimit => {
+                                log(
+                                    "Native Responses retry prefix reached 32 KiB before a generated delta; forwarding without in-band retry.",
+                                    Some(&req_id),
+                                );
+                            }
+                            responses::PreflightResult::TimedOut => {
+                                log(
+                                    "Native Responses stream idle timeout before first generated delta; forwarding buffered prefix then ending stream.",
+                                    Some(&req_id),
+                                );
+                                preflight_timed_out = true;
+                            }
+                            _ => {}
+                        }
+                    }
                     return responses::forward(
                         response.status,
                         response.headers,
@@ -3910,6 +3970,7 @@ async fn dispatch_upstream(
                         t_start,
                         permit,
                         active_guard,
+                        preflight_timed_out,
                     )
                     .await;
                 }
