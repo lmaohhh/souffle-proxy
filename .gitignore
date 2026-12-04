@@ -7,3 +7,5 @@ docs/
 .agents/
 tests/
 TEST_*.md
+# Local agent progress notes are not product documentation.
+/PROGRESS-*.md
