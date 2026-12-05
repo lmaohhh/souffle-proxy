@@ -20,6 +20,7 @@ from tests.e2e import mock_upstream as mock
 from tests.e2e.proxy_process import get_free_port
 
 ERROR400 = b'{"error":{"message":"synthetic transient 400","type":"upstream_error"}}'
+ERROR500 = b'{"error":{"message":"synthetic transient 500","type":"upstream_error"}}'
 
 
 async def run(binary, expected_hash):
@@ -38,7 +39,7 @@ async def run(binary, expected_hash):
         captures["h2"].append((headers, body, payload))
         if len(captures["h2"]) <= 2:
             self.send_headers(stream_id, 400 if len(captures["h2"]) == 1 else 500, "application/json")
-            await self.send_data(stream_id, ERROR400, end_stream=True)
+            await self.send_data(stream_id, ERROR400 if len(captures["h2"]) == 1 else ERROR500, end_stream=True)
             return
         await original_h2(self, stream_id, headers, wire_body)
 
@@ -55,7 +56,7 @@ async def run(binary, expected_hash):
                     self.stream_bodies.pop(stream_id, None)
                     self._http.send_headers(stream_id, [(b":status", b"400" if len(captures["h3"]) == 1 else b"500"),
                                                         (b"content-type", b"application/json")])
-                    self._http.send_data(stream_id, ERROR400, end_stream=True)
+                    self._http.send_data(stream_id, ERROR400 if len(captures["h3"]) == 1 else ERROR500, end_stream=True)
                     self.transmit()
                     return
                 await super()._finish_request(stream_id)
