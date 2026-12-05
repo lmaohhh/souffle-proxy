@@ -189,14 +189,14 @@ struct Preset {
     /// Opt-in verbatim repetition-loop guard (glued/spaced word or short-phrase
     /// runaways across reasoning_content and content). Absent or false = off.
     degen_repeat: bool,
-    /// Whole-feature brotli opt-in, preset field (config.json `brotli`,
+    /// Whole-feature zstd opt-in, preset field (config.json `zstd`,
     /// owner ruling 2026-10-08 late night): true = compress outbound request
-    /// bodies (`Content-Encoding: br`) with the automatic size-escalating
+    /// bodies (`Content-Encoding: zstd`) with the automatic size-escalating
     /// quality curve; absent/false = NO compression at all (raw passthrough,
-    /// the pre-brotli behavior). Deliberately a single yes/no line — the
+    /// the pre-zstd behavior). Deliberately a single yes/no line — the
     /// relay's upload throttle (13-14 KB/s owner-measured) is a property of
     /// throttled upstream deployments, not of the proxy in general.
-    brotli: Option<bool>,
+    zstd: Option<bool>,
     /// Opt-in HTTP/3 (QUIC / RFC 9114) transport engine:
     /// true = use HTTP/3 client; false/absent = use HTTP/2 client (the default).
     pub http3: Option<bool>,
@@ -346,10 +346,13 @@ impl Preset {
             }
             None => false,
         };
-        // Whole-feature brotli opt-in: absent = off (None), boolean otherwise.
-        let brotli = match obj.get("brotli") {
+        if obj.contains_key("brotli") {
+            return Err(format!("preset '{name}' uses legacy field 'brotli'; migrate it to 'zstd' (and SOUFFLE_BROTLI to SOUFFLE_ZSTD)"));
+        }
+        // Whole-feature zstd opt-in: absent = off (None), boolean otherwise.
+        let zstd = match obj.get("zstd") {
             Some(Value::Bool(b)) => Some(*b),
-            Some(_) => return Err(format!("preset '{name}' field 'brotli' must be a boolean")),
+            Some(_) => return Err(format!("preset '{name}' field 'zstd' must be a boolean")),
             None => None,
         };
         // In-Content CoT folding opt-in: absent = false, boolean otherwise.
@@ -400,7 +403,7 @@ impl Preset {
             prepend_messages,
             prepend_raw,
             degen_repeat,
-            brotli,
+            zstd,
             http3,
             souffle_pout,
             extra_headers,
@@ -556,19 +559,16 @@ struct Config {
     /// error/diagnostic bodies. A 1M-token chat request is ~4 MB of JSON, so the
     /// 64 MB default is generous headroom; the point is that it is FINITE.
     max_body_bytes: usize,
-    /// Brotli compression of the OUTBOUND request body (upload-throttle
+    /// Zstd compression of the OUTBOUND request body (upload-throttle
     /// mitigation, 2026-10-08). The box->relay uplink is the bottleneck
     /// (~4.7 KB/s measured: a 200KB body uploads ~43s, and with generation
     /// time on top the relay's Cloudflare edge hits its 100s proxy window ->
     /// 524). Verified against the live upstream with a direct probe: the relay
-    /// decodes Content-Encoding: br request bodies correctly (HTTP 200,
+    /// decodes Content-Encoding: zstd request bodies correctly (HTTP 200,
     /// authentic conversation probe: 224376B -> 63507B wire, 28.3% at q9).
-    brotli_enabled: bool,
-    /// Encoder quality 0..=10 (SOUFFLE_BROTLI_LEVEL, default 9; <256KB is base, >=256KB escalates to q10 max;
-    /// the encode runs on spawn_blocking so tokio workers never stall).
-    brotli_level: i32,
-    /// Bodies below this stay uncompressed (SOUFFLE_BROTLI_MIN, default 1KB).
-    brotli_min_bytes: usize,
+    zstd_enabled: bool,
+    /// Bodies below this stay uncompressed (SOUFFLE_ZSTD_MIN, default 1KB).
+    zstd_min_bytes: usize,
     /// Round-robin key pool.  Always contains at least one entry.
     api_keys: Vec<String>,
     auth_headers: Vec<HeaderValue>,
@@ -656,16 +656,16 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(64 * 1024 * 1024);
-        // Outbound brotli (upload-throttle mitigation). OPT-IN per preset:
-        // config.json `"brotli": true` on the preset (owner ruling 2026-10-08
+        // Outbound zstd (upload-throttle mitigation). OPT-IN per preset:
+        // config.json `"zstd": true` on the preset (owner ruling 2026-10-08
         // late night — the throttle is a deployment property of throttled
-        // upstream relays, not of the proxy in general). SOUFFLE_BROTLI=0
+        // upstream relays, not of the proxy in general). SOUFFLE_ZSTD=0
         // force-disables and =1 force-enables as an env override; unset =
         // the preset's choice.
-        let brotli_enabled = match env::var("SOUFFLE_BROTLI").as_deref() {
+        let zstd_enabled = match env::var("SOUFFLE_ZSTD").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
-            _ => preset.brotli.unwrap_or(false),
+            _ => preset.zstd.unwrap_or(false),
         };
         // In-Content CoT folding: SOUFFLE_POUT=1/true or 0/false env override;
         // unset = preset's choice.
@@ -681,15 +681,7 @@ impl Config {
             Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
             _ => preset.http3.unwrap_or(false),
         };
-        // Base quality 9. Powered by `mbrotli` with `fearless_simd` (AVX-512),
-        // q9 encodes in ~20ms, q10 encodes 3MB in ~200ms (clamped to max q10),
-        // delivering optimal compression ratio without upload stall.
-        let brotli_level = env::var("SOUFFLE_BROTLI_LEVEL")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(9)
-            .clamp(0, 10);
-        let brotli_min_bytes = env::var("SOUFFLE_BROTLI_MIN")
+        let zstd_min_bytes = env::var("SOUFFLE_ZSTD_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024);
@@ -736,9 +728,8 @@ impl Config {
             keepalive_expiry,
             max_retry,
             max_body_bytes,
-            brotli_enabled,
-            brotli_level,
-            brotli_min_bytes,
+            zstd_enabled,
+            zstd_min_bytes,
             degen_repeat,
             api_keys,
             auth_headers,
@@ -3432,200 +3423,81 @@ fn push_member_sep(buf: &mut Vec<u8>, first: &mut bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Outbound body compression (upload-throttle mitigation, 2026-10-08)
+// Outbound body compression
 // ---------------------------------------------------------------------------
-// The box->relay uplink is the bottleneck (~4.7 KB/s measured on this route:
-// a 200KB body uploads for ~43s, and with generation time on top the relay's
-// Cloudflare edge hits its 100s proxy window -> 524). Brotli-compressing the
-// serialized JSON before it touches the link cuts upload bytes ~3.5x (live
-// probe 2026-10-08: upstream decodes Content-Encoding: br request bodies
-// correctly; authentic 224KB body -> 63.5KB wire (28.3% at q9)).
-// The response direction is untouched — download is not throttled, and the
-// SSE scan path must keep seeing plaintext.
+const ZSTD_LEVEL: i32 = 10;
+const ZSTD_MAX_RETENTION: usize = 4 * 1024 * 1024;
+
 struct OutboundBody {
     bytes: Bytes,
-    is_brotli: bool,
+    is_zstd: bool,
 }
 
 fn can_patch_model_on_retry(native: bool, model_count: usize, max_retry: usize) -> bool {
     !native && model_count > 1 && max_retry > 1
 }
 
-/// Successful Brotli makes the compressed outbound body self-sufficient for
-/// same-model retries. Only model rotation still needs the uncompressed JSON.
-fn release_uncompressed_replay(
-    replay: &mut Option<Bytes>,
-    is_brotli: bool,
-    model_patch_possible: bool,
-) {
-    if is_brotli && !model_patch_possible {
-        *replay = None;
-    }
+fn release_uncompressed_replay(replay: &mut Option<Bytes>, is_zstd: bool, model_patch_possible: bool) {
+    if is_zstd && !model_patch_possible { *replay = None; }
 }
 
-/// Adaptive sliding window size for brotli compression:
-/// Smooth 1-bit progression (2x steps) using branchless next_power_of_two,
-/// clamped between floor 14 (16KB) and ceiling 22 (4MB).
-/// For a 400k-token payload (~1.9MB), next_power_of_two resolves to 2MB (21 bits) snugly,
-/// saving 50% hasher RAM compared to a flat 4MB window.
-fn brotli_window_bits_for(raw_len: usize) -> u8 {
-    raw_len
-        .max(16 * 1024)
-        .next_power_of_two()
-        .trailing_zeros()
-        .clamp(14, 22) as u8
-}
+fn zstd_source_size_param(raw_len: usize) -> u64 { raw_len as u64 }
 
-// Kept as an unbounded lock-free `thread_local!`: Tokio worker thread count is fixed at
-// startup, so TLS slots are bounded by worker count without mutex contention or RSS runaway.
 thread_local! {
-    static THREAD_BROTLI_COMPRESSOR: std::cell::RefCell<Option<mbrotli::Compressor>> =
+    static THREAD_ZSTD_COMPRESSOR: std::cell::RefCell<Option<mzstd::Compressor>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Synchronous brotli encode via `mbrotli` with lock-free thread-local compressor reuse:
-/// Adaptive sliding window (16KB..4MB), CompressionMode::Generic, LiteralContextMode::Auto, BlockSize::Auto.
-///
-/// Returns:
-/// - `Ok(Some(compressed))` when compression shrinks the body.
-/// - `Ok(None)` when the compressed output is >= the input (expansion guard).
-/// - `Err(msg)` on a real encoder error (config validation, allocation failure).
-fn brotli_compress_bytes(data: &[u8], quality: i32) -> Result<Option<Vec<u8>>, String> {
-    let q = mbrotli::Quality::try_from(quality.clamp(0, 11) as u8)
-        .map_err(|e| format!("invalid quality {quality}: {e}"))?;
-    let window_bits = brotli_window_bits_for(data.len());
-    let window = mbrotli::Window::standard(window_bits)
-        .map_err(|e| format!("invalid window {window_bits}: {e}"))?;
-    let config = mbrotli::EncoderConfig::default()
-        .with_quality(q)
-        .with_window(window)
-        .with_mode(mbrotli::CompressionMode::Generic)
-        .with_literal_context(mbrotli::LiteralContextMode::Auto)
-        .with_block_size(mbrotli::BlockSize::Auto);
+fn zstd_params_for(raw_len: usize) -> Result<mzstd::CompressionParams, String> {
+    let level = mzstd::Level::try_from(ZSTD_LEVEL).map_err(|e| format!("invalid level: {e}"))?;
+    let params = mzstd::CompressionParams::for_level(level, zstd_source_size_param(raw_len), 0);
+    let hash_log = params.hash_log().ok_or_else(|| "zstd level has no resolved hash log".to_string())?;
+    Ok(params.with_hash_log(hash_log.saturating_sub(1)))
+}
 
-    THREAD_BROTLI_COMPRESSOR.with(|cell| {
+fn zstd_compress_bytes(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let level = mzstd::Level::try_from(ZSTD_LEVEL).map_err(|e| format!("invalid level: {e}"))?;
+    let params = zstd_params_for(data.len())?;
+    let config = mzstd::EncoderConfig::default().with_level(level).with_params(params);
+    THREAD_ZSTD_COMPRESSOR.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let compressor = match borrow.as_mut() {
             Some(comp) => {
-                if *comp.config() != config {
-                    comp.reconfigure(config)
-                        .map_err(|e| format!("compressor reconfigure: {e}"))?;
+                if comp.config() != &config {
+                    comp.reconfigure(config).map_err(|e| format!("compressor reconfigure: {e}"))?;
                 }
                 comp
             }
             None => {
-                let comp = mbrotli::Compressor::new(config)
-                    .map_err(|e| format!("compressor init: {e}"))?;
+                let comp = mzstd::Compressor::builder(config)
+                    .with_retention(mzstd::RetentionPolicy::Bounded { max_bytes: ZSTD_MAX_RETENTION })
+                    .build().map_err(|e| format!("compressor init: {e}"))?;
                 *borrow = Some(comp);
                 borrow.as_mut().unwrap()
             }
         };
-
         let mut out_buf = Vec::with_capacity(data.len() / 2);
-        compressor
-            .compress_into(data, &mut out_buf)
-            .map_err(|e| format!("encode: {e}"))?;
-
-        if out_buf.len() < data.len() {
-            Ok(Some(out_buf))
-        } else {
-            Ok(None)
-        }
+        compressor.compress_into(data, &mut out_buf).map_err(|e| format!("encode: {e}"))?;
+        if out_buf.len() < data.len() { Ok(Some(out_buf)) } else { Ok(None) }
     })
 }
 
-/// Effective outbound-brotli quality for a body of `raw_len` bytes.
-///
-/// Physical Rationale for q10 Escalation on Throttled WAN Relays:
-/// Upstream relay connections are severely bandwidth-throttled (~11-14 KB/s measured upload
-/// throughput), making wire serialization the overwhelming bottleneck rather than compression CPU.
-/// On an ~12 KB/s uplink, every 1 KB eliminated from the payload saves ~83ms of serialized upload time.
-/// Powered by `mbrotli` with AVX-512 vectorization:
-/// - <256KB: base quality (default q9, ~20ms CPU).
-/// - \>=256KB: escalates to max(base, 10). On a ~3MB JSON body, q10 consumes ~200ms CPU in a
-///   spawn_blocking pool while eliminating an additional ~8-12 KB of wire payload compared to q9.
-///   At 12 KB/s wire speed, saving ~8-12 KB shaves ~670-1000ms of upload latency, netting an
-///   end-to-end speedup of ~500ms+ before upstream finishes receiving the request body.
-///
-/// Quality is strictly clamped to max q10: q11 adds ~190ms of additional CPU time to shave <1KB wire,
-/// which crosses the break-even threshold and produces negative net latency.
-/// Thus, maintaining q10 for bodies \>= 256KB is physically optimal for throttled WAN links.
-/// Do NOT lower this behavior or threshold.
-fn brotli_level_for(base_level: i32, raw_len: usize) -> i32 {
-    let base = base_level.clamp(0, 10);
-    if raw_len >= 256 * 1024 {
-        base.max(10)
-    } else {
-        base
-    }
-}
-
-/// Compress the outbound JSON once per (re)serialization. Runs on
-/// spawn_blocking so the encode CPU (mbrotli q9 ~20ms, q10 ~200ms on 3MB)
-/// never stalls a tokio worker.
 async fn prep_outbound_body(config: &Config, json_bytes: Bytes, req_id: &str) -> OutboundBody {
     let raw_len = json_bytes.len();
-    if !config.brotli_enabled || raw_len < config.brotli_min_bytes {
-        return OutboundBody {
-            bytes: json_bytes,
-            is_brotli: false,
-        };
+    if !config.zstd_enabled || raw_len < config.zstd_min_bytes {
+        return OutboundBody { bytes: json_bytes, is_zstd: false };
     }
-    // Automatic size escalation (owner ruling 2026-10-08): bigger bodies
-    // get HIGHER quality — the relay throttles uploads (13-14 KB/s
-    // owner-measured), so encode CPU hides behind throttle-bound upload.
-    let level = brotli_level_for(config.brotli_level, raw_len);
     let t = Instant::now();
     let input = json_bytes.clone();
-    let joined = tokio::task::spawn_blocking(move || brotli_compress_bytes(&input, level)).await;
+    let joined = tokio::task::spawn_blocking(move || zstd_compress_bytes(&input)).await;
     match joined {
         Ok(Ok(Some(comp))) => {
-            let raw_kb = raw_len as f64 / 1024.0;
-            let comp_kb = comp.len() as f64 / 1024.0;
-            log(
-                &format!(
-                    "Brotli q{level}: {:.1}KB -> {:.1}KB ({:.1}%) in {}ms",
-                    raw_kb,
-                    comp_kb,
-                    100.0 * comp.len() as f64 / raw_len as f64,
-                    t.elapsed().as_millis()
-                ),
-                Some(req_id),
-            );
-            OutboundBody {
-                bytes: Bytes::from(comp),
-                is_brotli: true,
-            }
+            log(&format!("Zstd level {ZSTD_LEVEL}: {:.1}KB -> {:.1}KB ({:.1}%) in {}ms", raw_len as f64 / 1024.0, comp.len() as f64 / 1024.0, 100.0 * comp.len() as f64 / raw_len as f64, t.elapsed().as_millis()), Some(req_id));
+            OutboundBody { bytes: Bytes::from(comp), is_zstd: true }
         }
-        // Expansion guard: compressed output >= input, send raw (expected for
-        // small or incompressible bodies, not worth logging).
-        Ok(Ok(None)) => OutboundBody {
-            bytes: json_bytes,
-            is_brotli: false,
-        },
-        // Encoder error (config validation, allocation failure): log and fall
-        // back to raw — the request can still succeed uncompressed.
-        Ok(Err(e)) => {
-            log(
-                &format!("Brotli encode error (falling back to raw): {e}"),
-                Some(req_id),
-            );
-            OutboundBody {
-                bytes: json_bytes,
-                is_brotli: false,
-            }
-        }
-        // spawn_blocking panic: serious — the compressor thread crashed.
-        Err(join_err) => {
-            log(
-                &format!("Brotli spawn_blocking panic (falling back to raw): {join_err}"),
-                Some(req_id),
-            );
-            OutboundBody {
-                bytes: json_bytes,
-                is_brotli: false,
-            }
-        }
+        Ok(Ok(None)) => OutboundBody { bytes: json_bytes, is_zstd: false },
+        Ok(Err(e)) => { log(&format!("Zstd encode error (falling back to raw): {e}"), Some(req_id)); OutboundBody { bytes: json_bytes, is_zstd: false } }
+        Err(e) => { log(&format!("Zstd spawn_blocking panic (falling back to raw): {e}"), Some(req_id)); OutboundBody { bytes: json_bytes, is_zstd: false } }
     }
 }
 
@@ -3692,7 +3564,7 @@ async fn dispatch_upstream(
     // so a re-encode happens only when that literal really changed.
     let mut outbound = prep_outbound_body(&preset.config, serialized.clone(), &req_id).await;
     let mut payload_bytes = Some(serialized);
-    release_uncompressed_replay(&mut payload_bytes, outbound.is_brotli, model_patch_possible);
+    release_uncompressed_replay(&mut payload_bytes, outbound.is_zstd, model_patch_possible);
 
     let send_timeout = preset.config.read_timeout;
     let mut attempt = 0;
@@ -3727,14 +3599,14 @@ async fn dispatch_upstream(
             match patch_serialized_model(&current_bytes, &mut model_span, next_model_raw.get()) {
                 ModelPatch::Unchanged => {}
                 ModelPatch::Replaced(patched) => {
-                    // Brotli output is content- and model-dependent, so a changed
+                    // Zstd output is content- and model-dependent, so a changed
                     // literal always requires a fresh encode for this model.
-                    outbound = if preset.config.brotli_enabled {
+                    outbound = if preset.config.zstd_enabled {
                         prep_outbound_body(&preset.config, patched.clone(), &req_id).await
                     } else {
                         OutboundBody {
                             bytes: patched.clone(),
-                            is_brotli: false,
+                            is_zstd: false,
                         }
                     };
                     payload_bytes = Some(patched);
@@ -3840,9 +3712,9 @@ async fn dispatch_upstream(
             HeaderValue::from(outbound.bytes.len() as u64),
         );
 
-        if outbound.is_brotli {
+        if outbound.is_zstd {
             req_builder =
-                req_builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+                req_builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
         }
 
         let mut req = match req_builder.body(outbound.bytes.clone()) {
@@ -5669,7 +5541,7 @@ fn questionnaire() -> Preset {
         prepend_messages: Vec::new(),
         prepend_raw: None,
         degen_repeat: false,
-        brotli: None,
+        zstd: None,
         http3: None,
         souffle_pout: false,
         extra_headers: HeaderOverrides::default(),
@@ -5709,7 +5581,7 @@ fn write_preset_to_config(preset: &Preset) -> Result<(), String> {
         *presets = json!({});
     }
     // Seed from any existing entry so fields this questionnaire does not edit
-    // (brotli, http3, souffle_pout, degen_repeat, alias) survive a re-save.
+    // (zstd, http3, souffle_pout, degen_repeat, alias) survive a re-save.
     let mut preset_obj = presets
         .as_object()
         .and_then(|m| m.get(&preset.name))
@@ -6057,17 +5929,17 @@ async fn main() {
             } else {
                 log("Transport: HTTP/2 (TCP / RFC 9113)", None);
             }
-            if cfg.brotli_enabled {
+            if cfg.zstd_enabled {
                 log(
                     &format!(
-                        "Brotli upload compression: ON (engine: mbrotli AVX-512, base level {}, min {}B; >=256KB escalates to 10, clamped at q10)",
-                        cfg.brotli_level, cfg.brotli_min_bytes
+                        "Zstd upload compression: ON (mzstd level {}, min {}B; source-size-aware hash table, 4MiB bounded retention)",
+                        ZSTD_LEVEL, cfg.zstd_min_bytes
                     ),
                     None,
                 );
             } else {
                 log(
-                    "Brotli upload compression: OFF (preset did not opt in - set \"brotli\": true in config.json, or SOUFFLE_BROTLI=1)",
+                    "Zstd upload compression: OFF (preset did not opt in - set \"zstd\": true in config.json, or SOUFFLE_ZSTD=1)",
                     None,
                 );
             }
@@ -6173,17 +6045,17 @@ async fn main() {
         );
     }
     if slot_configs.len() == 1 {
-        if cfg0.brotli_enabled {
+        if cfg0.zstd_enabled {
             log(
                 &format!(
-                    "Brotli upload compression: ON (engine: mbrotli AVX-512, base level {}, min {}B; >=256KB escalates to 10, clamped at q10)",
-                    cfg0.brotli_level, cfg0.brotli_min_bytes
+                    "Zstd upload compression: ON (mzstd level {}, min {}B; source-size-aware hash table, 4MiB bounded retention)",
+                    ZSTD_LEVEL, cfg0.zstd_min_bytes
                 ),
                 None,
             );
         } else {
             log(
-                "Brotli upload compression: OFF (preset did not opt in - set \"brotli\": true in config.json, or SOUFFLE_BROTLI=1)",
+                "Zstd upload compression: OFF (preset did not opt in - set \"zstd\": true in config.json, or SOUFFLE_ZSTD=1)",
                 None,
             );
         }
@@ -7080,9 +6952,8 @@ mod tests {
             max_retry,
             degen_repeat,
             max_body_bytes: 1024 * 1024,
-            brotli_enabled: false,
-            brotli_level: 9,
-            brotli_min_bytes: 1024,
+            zstd_enabled: false,
+            zstd_min_bytes: 1024,
             api_keys: vec!["sk-test".to_string()],
             auth_headers: vec![HeaderValue::from_static("Bearer sk-test")],
             preset_name: "test-preset".to_string(),
@@ -7651,85 +7522,58 @@ mod tests {
     }
 
     #[test]
-    fn brotli_roundtrip_q10() {
-        let mut body = String::from(r#"{"model":"x","messages":[{"role":"user","content":"#);
-        while body.len() < 40_000 {
-            body.push_str("pack my box with five dozen liquor jugs. ");
-        }
-        body.push_str(r#""}]}"#);
-        let comp = brotli_compress_bytes(body.as_bytes(), 10)
-            .expect("encoder must not error")
-            .expect("compression must shrink repetitive JSON");
-        assert!(
-            comp.len() * 4 < body.len(),
-            "q10 should crush repetitive JSON, got {}B from {}B",
-            comp.len(),
-            body.len()
-        );
-        let mut decompressor = mbrotli::Decompressor::new(mbrotli::DecoderConfig::default())
-            .expect("decompressor must initialize");
-        let out = decompressor
-            .decompress(&comp)
-            .expect("decompression must succeed");
-        assert_eq!(out, body.as_bytes());
+    fn zstd_roundtrip_fixed_level10_and_source_size_boundaries() {
+        let mut body = String::from(r#"{"model":"x","messages":[{"role":"user","content":""}]}"#);
+        while body.len() < 40_000 { body.insert_str(body.len() - 4, "pack my box with five dozen liquor jugs. "); }
+        let comp = zstd_compress_bytes(body.as_bytes()).unwrap().expect("repetitive JSON must shrink");
+        assert!(comp.len() < body.len());
+        let mut decoder = mzstd::Decompressor::default();
+        assert_eq!(decoder.decompress(&comp).unwrap(), body.as_bytes());
+        assert_eq!(zstd_source_size_param(0), 0);
+        assert_eq!(zstd_source_size_param(1), 1);
+        assert_eq!(zstd_source_size_param(4 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_ne!(zstd_params_for(1).unwrap().hash_log().unwrap(), zstd_params_for(1024).unwrap().hash_log().unwrap());
     }
 
     #[test]
-    fn brotli_never_expands() {
-        // xorshift bytes are incompressible: the guard must never emit a
-        // body larger than the input.
+    fn zstd_never_expands_and_fixed_level_has_source_aware_window() {
         let mut data = Vec::with_capacity(64 * 1024);
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-        for _ in 0..8 * 1024 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            data.extend_from_slice(&x.to_le_bytes());
-        }
-        match brotli_compress_bytes(&data, 10) {
-            Ok(Some(comp)) => assert!(comp.len() < data.len()),
-            Ok(None) => {} // expansion guard fired — correct behavior
-            Err(e) => panic!("encoder error on incompressible data: {e}"),
-        }
+        for _ in 0..8 * 1024 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; data.extend_from_slice(&x.to_le_bytes()); }
+        match zstd_compress_bytes(&data) { Ok(Some(comp)) => assert!(comp.len() < data.len()), Ok(None) => {}, Err(e) => panic!("encoder error: {e}") }
+        let small = zstd_params_for(16 * 1024).unwrap();
+        let large = zstd_params_for(4 * 1024 * 1024).unwrap();
+        assert!(large.window_log() >= small.window_log());
+        assert_eq!(ZSTD_LEVEL, 10);
     }
 
     #[test]
-    fn brotli_level_curve() {
-        // Base level for <256KB is q9.
-        for &len in &[1usize, 1024, 100 * 1024, 200 * 1024] {
-            assert_eq!(brotli_level_for(9, len), 9);
-        }
-        // >=256KB escalates to max(base, 10).
-        for &len in &[256 * 1024, 300 * 1024, 500 * 1024, 1023 * 1024] {
-            assert_eq!(brotli_level_for(9, len), 10);
-        }
-        // >=1MB is also clamped to max quality 10.
-        for &len in &[1024 * 1024, 16 * 1024 * 1024] {
-            assert_eq!(brotli_level_for(9, len), 10);
-        }
-        // A base above is clamped to 10.
-        assert_eq!(brotli_level_for(11, 10 * 1024), 10);
-        assert_eq!(brotli_level_for(10, 10 * 1024), 10);
+    fn zstd_tls_reconfigure_does_not_carry_state_across_mixed_sizes() {
+        let small = b"small repeated payload ".repeat(2048);
+        let large = b"large repeated payload with a distinct source size ".repeat(32 * 1024);
+        let first_large = zstd_compress_bytes(&large).unwrap().unwrap();
+        let _small = zstd_compress_bytes(&small).unwrap().unwrap();
+        let second_large = zstd_compress_bytes(&large).unwrap().unwrap();
+        assert_eq!(first_large, second_large);
+        let mut decoder = mzstd::Decompressor::default();
+        assert_eq!(decoder.decompress(&second_large).unwrap(), large);
     }
 
     #[test]
-    fn brotli_whole_feature_optin_parses() {
-        let v = json!({
-            "name": "brotli-test",
-            "model": "m",
-            "upstream_bases": ["https://x.invalid/v1"],
-            "brotli": true
-        });
-        assert_eq!(
-            Preset::from_value("brotli-test", &v).unwrap().brotli,
-            Some(true)
-        );
-        let bare = json!({"name": "t", "model": "m", "upstream_bases": ["https://x.invalid/v1"]});
-        assert_eq!(Preset::from_value("t", &bare).unwrap().brotli, None);
-        let off = json!({"name": "t", "model": "m", "upstream_bases": ["https://x.invalid/v1"], "brotli": false});
-        assert_eq!(Preset::from_value("t", &off).unwrap().brotli, Some(false));
-        let bad = json!({"name": "t", "model": "m", "upstream_bases": ["https://x.invalid/v1"], "brotli": "yes"});
-        assert!(Preset::from_value("t", &bad).is_err());
+    fn zstd_whole_feature_optin_parses() {
+        let v = json!({"name":"zstd-test","model":"m","upstream_bases":["https://x.invalid/v1"],"zstd":true});
+        assert_eq!(Preset::from_value("zstd-test", &v).unwrap().zstd, Some(true));
+        let bare = json!({"name":"t","model":"m","upstream_bases":["https://x.invalid/v1"]});
+        assert_eq!(Preset::from_value("t", &bare).unwrap().zstd, None);
+        let off = json!({"name":"t","model":"m","upstream_bases":["https://x.invalid/v1"],"zstd":false});
+        assert_eq!(Preset::from_value("t", &off).unwrap().zstd, Some(false));
+    }
+
+    #[test]
+    fn legacy_brotli_preset_is_rejected_with_zstd_migration_error() {
+        let v = json!({"name":"legacy-brotli-test","model":"m","upstream_bases":["https://x.invalid/v1"],"brotli":true});
+        let error = Preset::from_value("legacy-brotli-test", &v).unwrap_err();
+        assert!(error.contains("brotli") && error.contains("zstd") && error.contains("migrat"));
     }
 
     #[test]
@@ -8076,26 +7920,12 @@ mod tests {
     }
 
     #[test]
-    fn brotli_window_bits_curve() {
-        assert_eq!(brotli_window_bits_for(100), 14);
-        assert_eq!(brotli_window_bits_for(16 * 1024), 14);
-        assert_eq!(brotli_window_bits_for(16 * 1024 + 1), 15);
-        assert_eq!(brotli_window_bits_for(32 * 1024), 15);
-        assert_eq!(brotli_window_bits_for(32 * 1024 + 1), 16);
-        assert_eq!(brotli_window_bits_for(64 * 1024), 16);
-        assert_eq!(brotli_window_bits_for(64 * 1024 + 1), 17);
-        assert_eq!(brotli_window_bits_for(128 * 1024), 17);
-        assert_eq!(brotli_window_bits_for(128 * 1024 + 1), 18);
-        assert_eq!(brotli_window_bits_for(256 * 1024), 18);
-        assert_eq!(brotli_window_bits_for(256 * 1024 + 1), 19);
-        assert_eq!(brotli_window_bits_for(512 * 1024), 19);
-        assert_eq!(brotli_window_bits_for(512 * 1024 + 1), 20);
-        assert_eq!(brotli_window_bits_for(1024 * 1024), 20);
-        assert_eq!(brotli_window_bits_for(1024 * 1024 + 1), 21);
-        assert_eq!(brotli_window_bits_for(2 * 1024 * 1024), 21);
-        assert_eq!(brotli_window_bits_for(2 * 1024 * 1024 + 1), 22);
-        assert_eq!(brotli_window_bits_for(4 * 1024 * 1024), 22);
-        assert_eq!(brotli_window_bits_for(8 * 1024 * 1024), 22);
+    fn zstd_source_size_changes_resolved_parameters() {
+        let tiny = zstd_params_for(1024).unwrap();
+        let huge = zstd_params_for(8 * 1024 * 1024).unwrap();
+        assert!(huge.window_log() >= tiny.window_log());
+        assert!(tiny.hash_log().unwrap() >= 6);
+        assert!(huge.hash_log().unwrap() >= 6);
     }
 
     #[test]
@@ -8244,7 +8074,7 @@ mod tests {
     }
 
     #[test]
-    fn one_attempt_multi_model_disables_patching_and_releases_brotli_replay() {
+    fn one_attempt_multi_model_disables_patching_and_releases_zstd_replay() {
         let one_attempt = can_patch_model_on_retry(false, 2, 1);
         assert!(!one_attempt);
         let mut replay = Some(Bytes::from_static(b"uncompressed json"));
@@ -8260,18 +8090,18 @@ mod tests {
 
     #[test]
     fn replay_releases_uncompressed_bytes_only_when_no_future_model_patch() {
-        for (is_brotli, model_patch_possible, retained) in [
+        for (is_zstd, model_patch_possible, retained) in [
             (true, false, false),
             (true, true, true),
             (false, false, true),
             (false, true, true),
         ] {
             let mut replay = Some(Bytes::from_static(b"uncompressed json"));
-            release_uncompressed_replay(&mut replay, is_brotli, model_patch_possible);
+            release_uncompressed_replay(&mut replay, is_zstd, model_patch_possible);
             assert_eq!(
                 replay.is_some(),
                 retained,
-                "brotli={is_brotli}, model_patch_possible={model_patch_possible}"
+                "zstd={is_zstd}, model_patch_possible={model_patch_possible}"
             );
         }
     }

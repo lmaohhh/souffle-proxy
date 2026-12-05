@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-async fn nayumi_brotli_filters_before_encoding_and_preserves_large_raw_input_on_h2_and_h3() {
+async fn nayumi_zstd_filters_before_encoding_and_preserves_large_raw_input_on_h2_and_h3() {
     let text = "synthetic compressible fixture; not production performance evidence. ".repeat(8192);
     let source = format!(
         r#"{{"input":[ {{"role":"user","content":{}}}, {{"type":"reasoning","encrypted_content":"OPAQUE\\\u0041","summary":[]}} ],"prompt_cache_key":"scope","thread_id":"remove"}}"#,
@@ -18,9 +18,8 @@ async fn nayumi_brotli_filters_before_encoding_and_preserves_large_raw_input_on_
             {
                 let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
                 let config = Arc::get_mut(&mut slot.config).unwrap();
-                config.brotli_enabled = true;
-                config.brotli_min_bytes = 1024;
-                config.brotli_level = 9;
+                config.zstd_enabled = true;
+                config.zstd_min_bytes = 1024;
             }
             let response = build_router(state)
                 .oneshot(request("/responses", &source))
@@ -33,13 +32,13 @@ async fn nayumi_brotli_filters_before_encoding_and_preserves_large_raw_input_on_
             let records = captured.lock().unwrap();
             assert_eq!(records.len(), 1);
             let record = &records[0];
-            assert_eq!(record.headers[header::CONTENT_ENCODING], "br");
+            assert_eq!(record.headers[header::CONTENT_ENCODING], "zstd");
             assert_eq!(
                 record.headers[header::CONTENT_LENGTH],
                 record.body.len().to_string()
             );
             let mut decoder =
-                mbrotli::Decompressor::new(mbrotli::DecoderConfig::default()).unwrap();
+                mzstd::Decompressor::default();
             let decoded = decoder.decompress(&record.body).unwrap();
             let body: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&decoded).unwrap();
             assert_eq!(body["input"].get(), original["input"].get());
