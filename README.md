@@ -256,8 +256,8 @@ override of native backend selection.
 
 Compression runs in `spawn_blocking` with a reusable thread-local compressor,
 reconfigured when the source-size-derived parameters change. Each operation emits
-an independent frame into a fresh output `Vec` initially sized to half the raw
-length. With compression enabled, bodies below `SOUFFLE_ZSTD_MIN` (default 1,024
+an independent frame into a fresh output `Vec` with initial capacity of half the
+raw length. With compression enabled, bodies below `SOUFFLE_ZSTD_MIN` (default 1,024
 bytes) bypass it. A frame is used only if strictly smaller than the raw body;
 non-shrinking output, encoder errors and blocking-task failures fall back to the
 original raw bytes. Only an actual compressed frame gets `Content-Encoding: zstd`;
@@ -389,7 +389,7 @@ that provider behavior can be compared without a rebuild.
 
 ## Runtime Architecture & Memory Optimization
 
-The proxy is engineered to operate with minimal resident memory (~9–15 MB Working Set) and zero operational memory leaks during long-lived SSE streaming sessions:
+The earlier ~9–15 MB Working Set figure is historical, not a bound for the Zstandard implementation. These runtime and allocator choices aim to reduce memory use during long-lived SSE streaming; actual RSS/Working Set and peaks depend on payloads and concurrency:
 
 - **`mimalloc` v3 Global Allocator, Stock Configuration**: Powered by Microsoft Research's `mimalloc` (vendored v3). No `mi_option_*` tuning calls are made: the two options this proxy once set (`arena_eager_commit = 2`, `purge_decommits = 1`) are exactly the vendored v3 defaults — verified value no-ops that additionally clobbered operator `MIMALLOC_*` env overrides (read at process load, before `main`), so the mimalloc FFI was removed. The codebase keeps exactly one `unsafe` block — the Windows `SIO_UDP_CONNRESET` ioctl in `upstream.rs` that hardens the QUIC socket against spurious `WSAECONNRESET` — audited and platform-necessary. `purge_delay` stays at the v3 default (1000 ms): immediate purge measured below the noise floor and mimalloc's own docs say it "decreases performance". Rationale recorded in the operator notes (soufflotheque lib, `llm-inference/souffle-proxy-operator.md`).
 - **Right-Sized Tokio Runtime**: Bounded to 3 worker threads (`worker_threads = 3`) — the workload is I/O-bound streaming, so the concurrency ceiling (`SOUFFLE_MAX_CONCURRENCY = 20`) needs only a handful of pollers (measured linear at C=100 in-tree). This saves ~29 OS thread stacks (~4.8 MB idle RAM on 32-core systems) and eliminates L1/L2 cache line bouncing and context switching.
