@@ -106,7 +106,7 @@ async def run(binary, expected_hash):
                                 pass
                             assert time.monotonic() < deadline, "fixture proxy health timeout"
                             await asyncio.sleep(0.05)
-                        body = r'{"model":"deepseek-souffle","messages":[ {"role":"user","content":"synthetic retry400 fixture"} ],"stream":false,"opaque":{"encoded":"\\u0041"}}'
+                        body = r'{"model":"synthetic-caller-model","messages":[ {"role":"user","content":"synthetic retry400 fixture"} ],"stream":false,"opaque":{"encoded":"\\u0041"}}'
                         response = await client.post("/v1/chat/completions", content=body.encode(),
                                                      headers={"content-type": "application/json"})
                         assert response.status_code == 200, (protocol, response.status_code, response.text)

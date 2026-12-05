@@ -176,7 +176,7 @@ async def run(binary, expected_hash, check_logs=False):
                         ("?error=400", True, ERROR400, 400),
                         ("?error=retryable", False, BUFFERED, 200),
                     ]:
-                        payload = '{"model":"deepseek-souffle","input":' + INPUT
+                        payload = '{"model":"synthetic-caller-model","input":' + INPUT
                         payload += ',"stream":' + str(streaming).lower() + '}'
                         if "error=retryable" in suffix:
                             payload = payload[:-1] + ',"prompt_cache_key":"hermes-synthetic-scope"}'
