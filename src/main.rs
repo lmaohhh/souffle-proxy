@@ -7533,6 +7533,12 @@ mod tests {
         assert_eq!(zstd_source_size_param(1), 1);
         assert_eq!(zstd_source_size_param(4 * 1024 * 1024), 4 * 1024 * 1024);
         assert_ne!(zstd_params_for(1).unwrap().hash_log().unwrap(), zstd_params_for(1024).unwrap().hash_log().unwrap());
+        let level = mzstd::Level::try_from(ZSTD_LEVEL).unwrap();
+        let base = mzstd::CompressionParams::for_level(level, 1024, 0);
+        let adjusted = zstd_params_for(1024).unwrap();
+        assert_eq!(adjusted.hash_log(), base.hash_log().map(|v| v.saturating_sub(1)));
+        assert_eq!(adjusted.window_log(), base.window_log());
+        assert_eq!(ZSTD_MAX_RETENTION, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -7545,6 +7551,18 @@ mod tests {
         let large = zstd_params_for(4 * 1024 * 1024).unwrap();
         assert!(large.window_log() >= small.window_log());
         assert_eq!(ZSTD_LEVEL, 10);
+    }
+
+    #[tokio::test]
+    async fn zstd_min_bytes_bypasses_small_payload_without_header() {
+        let state = make_test_app_state("http://127.0.0.1:1/v1", false, 1);
+        let mut config = (*state.slots[0].config).clone();
+        config.zstd_enabled = true;
+        config.zstd_min_bytes = 1024;
+        let input = Bytes::from_static(br#"{"small":true}"#);
+        let output = prep_outbound_body(&config, input.clone(), "test").await;
+        assert_eq!(output.bytes, input);
+        assert!(!output.is_zstd);
     }
 
     #[test]
