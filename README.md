@@ -41,12 +41,12 @@ guarantee instead of a hope.
   disconnect, credits stats, frees the concurrency slot, and moves on.
 - **Caps everything that can grow.** Request bodies (64 MB default), upstream error bodies
   (64 KB), free retries (8), idle reads (`SOUFFLE_READ_TIMEOUT`).
-- **AVX-512 Brotli Upload Engine (`mbrotli`).** Outbound request bodies can be compressed via `mbrotli` with AVX-512 `fearless_simd` vectorization, clamped to maximum quality 10 (`q9` base for <256KB, `q10` for >=256KB) with adaptive sliding window sizing (`14..22` bits / 16KB..4MB) dynamically matched to payload length. Achieves ~28.3% wire footprint on real-world multi-turn conversational payloads in 12.8 ms.
+- **Fixed level-10 Zstandard uploads (`mzstd` pinned to `0.2.17`).** Opt-in outbound request compression uses actual-source-size defaults with only `hash_log` reduced by one, native backend selection, and 4 MiB post-operation retention per compressor. Small, non-shrinking or failed encodes remain raw; see the compression contract below.
 - **SIMD SSE Stream Scanner (`memchr::memmem`).** SSE event chunk parsing utilizes vector substring search (`\ndata: `, `\r\ndata: `, `data: `), eliminating scalar sliding overhead across high-throughput token streams.
 - **SIMD Array Scanner (`memchr::memchr2`).** Delimiter and quote scanning for request message arrays executes at ~30 GB/s, skipping full character AST parsing.
 - **Owned RawValue Pipeline & Verbatim Byte Preservation.** All `/v1/chat/completions` traffic operates on `BTreeMap<String, Box<RawValue>>`, preserving exact client message bytes, whitespace, and Unicode formatting verbatim.
 - **Opt-in HTTP/3 (QUIC / RFC 9114) upstream transport.** Presets that set `"http3": true`
-  talk to the upstream over HTTP/3 instead of HTTP/2 — QUIC 1-RTT with ALPN `h3`, brotli,
+  talk to the upstream over HTTP/3 instead of HTTP/2 — QUIC 1-RTT with ALPN `h3`, Zstandard,
   splicing and retry semantics unchanged. Presets without `"http3"` keep the HTTP/2 engine
   untouched as the default; the feature is strictly per-preset opt-in.
 - **Zero-AST Structural Message Splicing.** `prepend_messages` and `append_messages` are pre-serialized at startup and spliced at the byte boundary with 0 AST nodes allocated, verifying the final element's `role == "user"` with zero heap bloat.
@@ -144,7 +144,7 @@ stray `link.exe` earlier in `PATH` (MSYS coreutils ships one) is otherwise
 picked up instead of MSVC's linker. `.cargo/config.toml` pins `rust-lld`, so the
 linker is never resolved by name from `PATH`.
 
-`.cargo/config.toml` pins `-C target-cpu=native` so the binary uses your CPU's own SIMD/AVX2/AVX-512 instructions out of the box. No Windows prebuilt binaries or tailored support are offered here—build it yourself, inspect the source, and adjust `config.json` to match your own setup.
+The release profile retains `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` and `strip = "symbols"`. `.cargo/config.toml` pins `-C target-cpu=native` so the binary uses your CPU's own SIMD/AVX2/AVX-512 instructions out of the box. No Windows prebuilt binaries or tailored support are offered here—build it yourself, inspect the source, and adjust `config.json` to match your own setup.
 
 `config.json` and `.env` live **beside the exe** (using `std::env::current_exe()`):
 
@@ -184,10 +184,10 @@ Tunable via environment variables:
 - `SOUFFLE_INSECURE_TLS=1` (for self-signed test environments only)
 - `SOUFFLE_HTTP3=1` / `true` forces HTTP/3 (QUIC) on every preset; `0` / `false` forces it
   off. Unset leaves the decision to each preset's `http3` field (default: `false`).
-- `SOUFFLE_BROTLI=1` / `0` force the outbound brotli compressor on/off for every preset;
-  unset defers to each preset's `brotli` field (default: off — raw passthrough).
-- `SOUFFLE_BROTLI_LEVEL` (default: `9`; 0..=10. Bodies ≥256KB escalate automatically to q10).
-- `SOUFFLE_BROTLI_MIN` (default: `1024` bytes; bodies smaller than this skip compression).
+- `SOUFFLE_ZSTD=1` / `0` force outbound Zstandard compression on/off for every preset;
+  unset (or any other value) defers to each preset's `zstd` field (default: off — raw passthrough).
+- `SOUFFLE_ZSTD_MIN` (default: `1024` bytes; bodies smaller than this skip compression).
+  The compression level is fixed at 10: there is no level knob or escalation ladder.
 - `SOUFFLE_LOG_LEVEL` (default: quiet — verbose log lines suppressed; `verbose` restores them).
 
 Startup stderr prints each preset's `souffle_pout`, `degen_repeat` and
@@ -210,8 +210,9 @@ Per-preset in `config.json`:
 - `prepend_messages`: array of message objects prepended to the conversation.
 - `append_messages`: array of message objects appended to the conversation.
 - `degen_repeat`: opt-in boolean; `true` aborts/retries exact verbatim repetition loops mid-stream or in buffered responses across `reasoning_content` and `content`. Absent or `false` = off (no env override).
-- `brotli`: opt-in boolean; `true` compresses outbound request bodies (`Content-Encoding: br`)
-  with the size-escalating quality curve. Absent or `false` = raw passthrough, no compression.
+- `zstd`: opt-in boolean; `true` enables fixed level-10 outbound request compression
+  (`Content-Encoding: zstd` only when the body actually shrinks). Absent or `false` = raw
+  passthrough unless overridden by `SOUFFLE_ZSTD=1`; `SOUFFLE_ZSTD=0` always disables it.
 - `souffle_pout`: opt-in boolean; `true` folds assistant `reasoning_content` into
   an `<think>` block prepended to `content` — for clients that can't render a separate
   reasoning channel. Absent or `false` = off.
@@ -243,6 +244,87 @@ Per-preset in `config.json`:
   headers, case-colliding names, non-object values, and non-string values fail startup with
   preset/field context. Configured values are not included in Debug output. Restart the
   proxy after changing `config.json`; it does not hot-reload configuration.
+
+### Outbound request compression
+
+The codec is **`mzstd = "=0.2.17"`, fixed level 10**. For each serialized request,
+parameters start at `CompressionParams::for_level(level10, actual_input_length, 0)`
+(no dictionary). Only the resolved `hash_log` is reduced by one; all other resolved
+parameters, including the source-size-aware history window, stay unchanged. This
+is not an unknown-size default, a manually fixed window, a quality ladder, or an
+override of native backend selection.
+
+Compression runs in `spawn_blocking` with a reusable thread-local compressor,
+reconfigured when the source-size-derived parameters change. Each operation emits
+an independent frame into a fresh output `Vec` initially sized to half the raw
+length. With compression enabled, bodies below `SOUFFLE_ZSTD_MIN` (default 1,024
+bytes) bypass it. A frame is used only if strictly smaller than the raw body;
+non-shrinking output, encoder errors and blocking-task failures fall back to the
+original raw bytes. Only an actual compressed frame gets `Content-Encoding: zstd`;
+`Content-Length` describes the transmitted body. The semaphore, retry budget and
+model-rewrite behavior are unchanged. Enable this only for upstreams that accept
+Zstandard request bodies, over either HTTP/2 or HTTP/3.
+
+`RetentionPolicy::Bounded { max_bytes: 4 * 1024 * 1024 }` limits codec-owned
+**retained capacity after each operation to 4 MiB per compressor**, releasing
+oversized buffers rather than keeping them between requests. It is **not** a
+4 MiB history-window setting, an in-operation peak-allocation limit, a total
+compressor-pool limit, or a process RSS/Working Set promise. Active codec working
+memory, request/output buffers and concurrent operations can exceed it. Historical
+Brotli tuning and benchmark receipts describe the old implementation, not this
+codec's performance or current memory contract.
+
+This changes outbound body encoding only: native **Responses and Messages** keep
+their existing protocol, caller identity-header and authorization rules (including
+explicit `extra_headers` and `session_filter` policy). Compression does not rewrite
+those identities or routing. Native response `Accept-Encoding: identity` remains
+separate from request `Content-Encoding: zstd`.
+
+### Config-schema migration (owner-run, offline)
+
+There is **no legacy alias**. A preset containing `brotli` now fails startup with
+an actionable migration error rather than silently disabling compression. Rename
+that preset field to `zstd`, preserving the JSON boolean exactly (`false` stays
+`false`; `true` stays `true`). Remove old `SOUFFLE_BROTLI`, `SOUFFLE_BROTLI_MIN` and
+`SOUFFLE_BROTLI_LEVEL` settings from launchers/services: use `SOUFFLE_ZSTD=0/1` and
+`SOUFFLE_ZSTD_MIN=1024` instead. There is no replacement level variable; the codec
+always uses level 10. The helper edits JSON only, not environment or launcher files.
+
+Use an owner-chosen **offline copy** first. An explicit `--config PATH` is required;
+there is no default live config path, executable-directory search, credential lookup
+or `.env` access. From the repository root, for example:
+
+```bash
+python scripts/migrate_zstd_config.py --config C:/path/to/staged-config.json
+python scripts/migrate_zstd_config.py --config C:/path/to/staged-config.json --write
+```
+
+The first command is a dry-run and never writes; only `--write` applies the change.
+Output contains counts, not preset names, config contents or credential values:
+`presets` inspected, `migrated` legacy fields, `enabled`/`disabled` migrated booleans,
+and `unchanged` presets. Exit 0 means validation succeeded (including a no-op);
+exit 2 means validation or a file operation failed. Existing `zstd` fields and
+absent opt-ins are untouched. Only preset key tokens change: unrelated values,
+nested objects, numeric precision, formatting and line endings are preserved.
+
+The whole file is validated before staging. Conflicting `brotli` and `zstd` fields
+(even if equal), non-boolean compression fields, malformed structure/JSON, duplicate
+JSON keys and linked/non-regular config files are rejected without applying a
+migration. A write stages a private same-directory file, flushes and fsyncs it,
+checks the source identity/metadata and bytes again, then atomically replaces the
+original. Staging/replace failures leave the original intact and remove the temp
+file under normal filesystem operation; a hard process crash can leave a staging
+file. Stop all other config writers first: the stale-source check is optimistic,
+not a filesystem compare-and-swap or protection against an arbitrary editor racing
+the final check. Atomic replacement prevents partially written JSON; it is not a
+power-loss durability guarantee. This command does not install, restart or cut
+over the proxy. Deployment and environment changes remain a separate owner action.
+
+Run the synthetic, offline tests without provider traffic or credentials:
+
+```bash
+python -B -m unittest discover -s scripts -p test_migrate_zstd_config.py -v
+```
 
 ### Session de-linking (Nayumi-compatible, opt-in)
 
@@ -290,7 +372,7 @@ headers, then query identifiers. Different scopes have separate counters.
 - `input`, `messages`, `tools`, `functions`, `text` and `response_format` are opaque
   subtrees: histories, tool arguments/results, schemas and encrypted reasoning keep their
   original raw JSON bytes. Other untouched values and unrelated raw query encoding are
-  preserved. Forced model, authorization, User-Agent, stream semantics and Brotli policy
+  preserved. Forced model, authorization, User-Agent, stream semantics and Zstandard policy
   are unchanged. Top-level settings on the blacklist really are removed: opt in only on
   presets intended for this behavior.
 
@@ -317,7 +399,7 @@ The proxy is engineered to operate with minimal resident memory (~9–15 MB Work
   - *Zero-AST Structural Splicing*: `prepend_messages` and `append_messages` splice pre-serialized raw fragments directly at array brackets, preserving client conversation tokens 100% bit-for-bit verbatim.
 - **Zero-Reallocation Serialization**: Serialization writes directly into a pre-allocated `Vec::with_capacity(raw_len + 512)` buffer via `serde_json::to_writer`, performing 0 vector reallocations and eliminating the 44% CPU bistable page decommit/recommit churn under `mimalloc`.
 - **Cached Timezone Formatting (`jiff 0.2`)**: Log timestamps cache `SYSTEM_TZ` in a static `OnceLock<jiff::tz::TimeZone>` and format civil datetime components directly, eliminating per-log-line Windows OS timezone registry queries.
-- **Native Target Codegen (`.cargo/config.toml`)**: Source builds deliberately pin `rustflags = ["-C", "target-cpu=native"]` so `cargo build --release` emits host AVX2/AVX-512 instructions (`mbrotli`, SIMD `memchr::memmem` / `memrchr`) out of the box without extra flags. `README.md` already documents AVX-512 / modern SIMD support; stripping or deferring `target-cpu=native` in `.cargo/config.toml` just because someone might compile from source on a modern CPU and copy that binary onto an older CPU—despite what the README states—would handicap source builds for a mythical workflow. If you genuinely need a portable binary for a different machine, override `RUSTFLAGS="-C target-cpu=x86-64-v3"` yourself when building.
+- **Native Target Codegen (`.cargo/config.toml`)**: Source builds deliberately pin `rustflags = ["-C", "target-cpu=native"]` so `cargo build --release` emits host AVX2/AVX-512 instructions (`mzstd`, SIMD `memchr::memmem` / `memrchr`) out of the box without extra flags. `README.md` already documents AVX-512 / modern SIMD support; stripping or deferring `target-cpu=native` in `.cargo/config.toml` just because someone might compile from source on a modern CPU and copy that binary onto an older CPU—despite what the README states—would handicap source builds for a mythical workflow. If you genuinely need a portable binary for a different machine, override `RUSTFLAGS="-C target-cpu=x86-64-v3"` yourself when building.
 
 ## House rules & Licensing
 
