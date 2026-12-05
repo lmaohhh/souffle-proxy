@@ -81,7 +81,10 @@ def assert_upload(record, expected, compressed, protocol, path):
     assert record["protocol"] == protocol, "upstream transport fallback"
     assert headers[":method"] == "POST", "wrong upstream method"
     assert headers[":path"] == path, "wrong upstream native route/query"
-    assert headers.get("accept-encoding") == "identity", "response encoding must be identity"
+    # Only native forwarding explicitly negotiates identity; compat chat inherits
+    # its existing absent Accept-Encoding header and still must not advertise a coding.
+    expected_response_encoding = None if path.split("?", 1)[0].endswith("/chat/completions") else "identity"
+    assert headers.get("accept-encoding") == expected_response_encoding, "response encoding negotiation changed"
     assert headers.get("authorization") == "Bearer local-synthetic-key", "wrong synthetic key"
     assert record["body"] == expected, "independently decoded upstream bytes differ"
     if compressed:
@@ -178,7 +181,9 @@ def synthetic_body(path, size, model=MODEL):
         source = (b'{"fixture":"synthetic","max_tokens":8,"messages":' + RAW_MESSAGES)
         expected = source
     elif path.endswith("/chat/completions"):
-        source = b'{"fixture":"synthetic","messages":' + RAW_MESSAGES
+        # Chat compatibility forwarding does not carry caller query parameters.
+        # Put the synthetic retry signal in a non-structural body field instead.
+        source = b'{"fixture":"synthetic","messages":' + RAW_MESSAGES + b',"mock_scenario":"retry"'
         expected = source
     elif path.endswith("/responses"):
         source = b'{"fixture":"synthetic","input":' + RAW_INPUT
@@ -298,7 +303,7 @@ async def run(binary, expected_hash=None, protocol="both"):
         path = headers[":path"]
         key = transport, path
         attempts[key] = attempts.get(key, 0) + 1
-        status = (429, 500, 200)[min(attempts[key] - 1, 2)] if "synthetic=retry" in path else 200
+        status = (429, 500, 200)[min(attempts[key] - 1, 2)] if parsed.get("mock_scenario") == "retry" else 200
         captures.append({"protocol": transport, "headers": headers, "wire": wire,
                          "body": decoded, "status": status})
         return status, ERROR if status != 200 else reply_for(path)
@@ -330,7 +335,8 @@ async def run(binary, expected_hash=None, protocol="both"):
 
     async def check(client, transport, scenario, route, source, expected, compressed,
                     retry_models=None):
-        path = "/custom" + route + "?synthetic=" + scenario
+        # Native routes preserve query spelling; compatibility chat uses its fixed route.
+        path = "/custom" + route + ("" if retry_models else "?synthetic=" + scenario)
         before = len(captures)
         response = await client.post(route + "?synthetic=" + scenario, content=source,
                                      headers={"content-type": "application/json"})
@@ -341,7 +347,7 @@ async def run(binary, expected_hash=None, protocol="both"):
             "response body must remain identity-negotiated"
         records = captures[before:]
         expected_statuses = [429, 500, 200] if retry_models else [200]
-        assert [record["status"] for record in records] == expected_statuses, "unexpected retry budget"
+        assert [record["status"] for record in records] == expected_statuses, ("unexpected retry budget", [(record["status"], record["headers"].get(":path")) for record in records])
         for index, record in enumerate(records):
             want = expected
             if retry_models:
@@ -404,7 +410,7 @@ async def run(binary, expected_hash=None, protocol="both"):
         mock.CERT_FILE, mock.KEY_FILE = original_certs
     assert not peer_errors, ("synthetic peer failure", peer_errors)
     # Only metadata is emitted, after owned processes/server/temp files are closed.
-    result = {"result": "PASS", "sha256": digest}
+    result = {"result": "PASS", "sha256": digest, "fixture_kind": "synthetic", "cases": results}
     print(json.dumps(result, ensure_ascii=True, sort_keys=True))
     return result
 
@@ -418,6 +424,12 @@ def argument_parser():
 
 
 class TestSyntheticFixtures(unittest.TestCase):
+    def test_chat_retry_control_is_in_the_forwarded_body(self):
+        source, expected = synthetic_body("/v1/chat/completions", 2048, RETRY_MODELS[0])
+        self.assertEqual(json.loads(source)["mock_scenario"], "retry")
+        self.assertEqual(json.loads(expected)["mock_scenario"], "retry")
+        self.assertEqual(len(expected), 2048)
+
     def test_boundaries_are_outbound_sizes_and_preserve_raw_values(self):
         for route in ("/v1/messages", "/v1/responses", "/v1/responses/compact",
                       "/v1/responses/input_tokens", "/v1/chat/completions"):
