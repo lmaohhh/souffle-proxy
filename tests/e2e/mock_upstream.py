@@ -1,11 +1,12 @@
 """
 tests/e2e/mock_upstream.py - Dual-Transport HTTP/2 and HTTP/3 Mock Upstream Server
 ==================================================================================
+Synthetic fixtures only; no captured provider traffic.
 Supports:
   - HTTP/2 over TLS (ALPN: h2) or plain TCP on TCP port
   - HTTP/3 over QUIC (ALPN: h3) on UDP port (using aioquic)
   - Full OpenAI-compatible /v1/models and /v1/chat/completions
-  - Request inspection: Content-Encoding: br (Brotli), body size, headers
+  - Request inspection: Content-Encoding: zstd (independently decoded Zstandard), body size, headers
   - Injected scenarios: stream_short, non_stream_short, stream_long, error_502,
     error_503, stream_reset_midway, h3_rejected (0x010b), h3_cancelled (0x010c),
     degen_stream, long_pause
@@ -24,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
-import brotli
+import zstandard
 import h2.config
 import h2.connection
 import h2.errors
@@ -126,18 +127,23 @@ GLOBAL_STATS = MockUpstreamStats()
 
 
 def decompress_if_needed(body: bytes, encoding: str) -> Tuple[bytes, Optional[Dict[str, Any]]]:
-    if not body:
-        return b"", None
-    decompressed = body
-    if encoding == "br":
-        try:
-            decompressed = brotli.decompress(body)
-        except Exception as e:
-            decompressed = body
+    """Decode one complete independent Zstd frame, never masking codec errors.
+
+    Unencoded non-JSON bodies remain inspectable. An advertised encoding must
+    be supported and valid, including for empty bodies; extra bytes/frames fail.
+    """
+    encoding = encoding.strip().lower()
+    if encoding == "zstd":
+        decompressed = zstandard.ZstdDecompressor().decompress(
+            body, max_output_size=32 * 1024 * 1024, allow_extra_data=False)
+    elif encoding in ("", "identity"):
+        decompressed = body
+    else:
+        raise ValueError(f"unsupported synthetic mock content-encoding: {encoding!r}")
     parsed = None
     try:
-        parsed = json.loads(decompressed.decode("utf-8"))
-    except Exception:
+        parsed = json.loads(decompressed)
+    except (UnicodeDecodeError, json.JSONDecodeError):
         pass
     return decompressed, parsed
 
