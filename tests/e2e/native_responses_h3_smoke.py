@@ -213,8 +213,11 @@ async def run(binary, expected_hash, check_logs=False):
                     assert "messages" not in payload, payload
                     assert headers["authorization"] == "Bearer local-synthetic-key"
                     assert headers["accept-encoding"] == "identity"
-                    if headers.get("content-encoding") == "zstd":
+                    if path.split("?", 1)[0].endswith("/responses"):
+                        assert headers.get("content-encoding") == "zstd", (path, headers)
                         assert raw_body != body, "Zstd header did not identify a compressed body"
+                    elif headers.get("content-encoding") == "zstd":
+                        assert raw_body != body, "auxiliary Zstd frame did not decompress"
                     else:
                         assert "content-encoding" not in headers, headers
                     assert headers["user-agent"] == "native-h3-synthetic-smoke"
