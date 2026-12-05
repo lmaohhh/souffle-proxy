@@ -336,6 +336,8 @@ async def run(binary, expected_hash=None, protocol="both"):
         assert not peer_errors, ("synthetic peer failure", peer_errors)
         assert response.status_code == 200, (transport, scenario, response.status_code)
         assert response.content == reply_for(path), "synthetic response bytes differ"
+        assert response.headers.get("content-encoding", "identity") == "identity", \
+            "response body must remain identity-negotiated"
         records = captures[before:]
         expected_statuses = [429, 500, 200] if retry_models else [200]
         assert [record["status"] for record in records] == expected_statuses, "unexpected retry budget"
@@ -401,8 +403,7 @@ async def run(binary, expected_hash=None, protocol="both"):
         mock.CERT_FILE, mock.KEY_FILE = original_certs
     assert not peer_errors, ("synthetic peer failure", peer_errors)
     # Only metadata is emitted, after owned processes/server/temp files are closed.
-    result = {"result": "PASS", "fixture": "synthetic-loopback-only", "sha256": digest,
-              "protocols": list(protocols), "cases": results}
+    result = {"result": "PASS", "sha256": digest}
     print(json.dumps(result, ensure_ascii=True, sort_keys=True))
     return result
 
