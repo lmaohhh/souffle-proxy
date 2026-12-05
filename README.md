@@ -310,7 +310,8 @@ nested objects, numeric precision, formatting and line endings are preserved.
 The whole file is validated before staging. Conflicting `brotli` and `zstd` fields
 (even if equal), non-boolean compression fields, malformed structure/JSON, duplicate
 JSON keys and linked/non-regular config files are rejected without applying a
-migration. A write stages a private same-directory file, flushes and fsyncs it,
+migration. Read-only source files are not replaced, and abbreviated write flags
+(such as `--w`) are rejected: consent must be the full `--write` flag. A write stages a private same-directory file, flushes and fsyncs it,
 checks the source identity/metadata and bytes again, then atomically replaces the
 original. Staging/replace failures leave the original intact and remove the temp
 file under normal filesystem operation; a hard process crash can leave a staging

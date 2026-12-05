@@ -125,6 +125,8 @@ def _snapshot(path):
 
 
 def _atomic_write(path, original, before, updated):
+    if not before.st_mode & stat.S_IWUSR:
+        raise MigrationError("config is read-only; migration was not applied")
     temporary = None
     try:
         # mkstemp creates a private file in the same directory/filesystem.
@@ -160,7 +162,7 @@ def migrate(path, *, write=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", required=True, type=Path,
                         help="explicit path to the JSON config to inspect")
     parser.add_argument("--write", action="store_true", help="apply the validated migration in place")

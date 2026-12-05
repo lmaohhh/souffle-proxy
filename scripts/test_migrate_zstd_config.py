@@ -142,6 +142,28 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_abbreviated_write_flag_is_not_explicit_consent(self):
+        for flag in ("--w", "--wr"):
+            with self.subTest(flag=flag):
+                original = self.put({"presets": {"x": {"brotli": True}}})
+                result = self.cli("--config", self.path, flag)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_read_only_source_rejection_leaves_no_staging_file(self):
+        original = self.put({"presets": {"x": {"brotli": True}}})
+        mode = self.path.stat().st_mode
+        try:
+            self.path.chmod(0o400)
+            result = self.cli("--config", self.path, "--write")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(self.path.read_bytes(), original)
+            self.assertEqual(list(self.directory.iterdir()), [self.path])
+        finally:
+            self.path.chmod(mode)
+            for item in self.directory.iterdir():
+                item.chmod(0o600)
+
     def test_missing_path_never_creates_file_or_echoes_path(self):
         missing = self.directory / "SECRET_SENTINEL.json"
         result = self.cli("--config", missing, "--write")
