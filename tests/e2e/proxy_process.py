@@ -1,6 +1,7 @@
 """
 tests/e2e/proxy_process.py - Subprocess Manager for souffle_proxy
 =================================================================
+Synthetic fixture configuration only.
 Manages isolated execution of the souffle_proxy binary under test:
   - Sandboxed configuration and presets in temporary directories
   - Dynamic port selection to prevent test port collisions
@@ -60,10 +61,10 @@ class ProxyProcess:
         self.presets = presets or {
             default_preset: {
                 "name": default_preset,
-                "model": "z-ai/glm-5.3",
+                "model": "synthetic-e2e-model",
                 "upstream_bases": ["https://127.0.0.1:19000/v1"],
                 "key_env": "SOUFFLE_API_KEY",
-                "brotli": True,
+                "zstd": True,
                 "inject": {},
             }
         }
@@ -109,11 +110,12 @@ class ProxyProcess:
         shutil.copy2(self.binary_path, sandboxed_exe)
 
         # Prepare env
-        env = os.environ.copy()
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("SOUFFLE_")}
         env["SOUFFLE_PROXY_PORT"] = str(self.port)
         env["SOUFFLE_PROXY_HOST"] = "127.0.0.1"
-        env["SOUFFLE_API_KEY"] = "sk-mock-e2e-secret-key-12345"
-        env["E2E_DUMMY_KEY"] = "sk-mock-e2e-dummy-key"
+        env["SOUFFLE_API_KEY"] = "local-synthetic-e2e-key"
+        env["E2E_DUMMY_KEY"] = "local-synthetic-dummy-key"
         env["SOUFFLE_INSECURE_TLS"] = "1"
         env.update(self.env_overrides)
 
@@ -135,7 +137,7 @@ class ProxyProcess:
 
         # Poll health endpoint
         deadline = time.time() + timeout
-        with httpx.Client(timeout=1.0) as client:
+        with httpx.Client(timeout=1.0, trust_env=False) as client:
             while time.time() < deadline:
                 if self.proc.poll() is not None:
                     self.log_f.flush()

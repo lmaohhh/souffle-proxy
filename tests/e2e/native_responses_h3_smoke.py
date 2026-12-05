@@ -77,7 +77,7 @@ async def run(binary, expected_hash, check_logs=False):
                 wire = bytes(self.stream_bodies.pop(stream_id, b""))
                 body, payload = mock.decompress_if_needed(wire, headers.get("content-encoding", ""))
                 path = headers[":path"]
-                records.append((path, headers, body, payload))
+                records.append((path, headers, body, payload, wire))
                 status, content_type = 200, b"application/json"
                 if "error=400" in path:
                     status, response = 400, ERROR400
@@ -122,7 +122,7 @@ async def run(binary, expected_hash, check_logs=False):
             shutil.copy2(binary, executable)
             assert hashlib.sha256(executable.read_bytes()).hexdigest().upper() == digest
             preset = {"model": "fixture-model", "api_mode": "responses",
-                      "key_env": "NATIVE_H3_SMOKE_KEY", "http3": True,
+                      "key_env": "NATIVE_H3_SMOKE_KEY", "http3": True, "zstd": True,
                       "upstream_bases": [f"https://127.0.0.1:{server.port}/custom/v1"],
                       "inject": {"reasoning": {"effort": "high"}, "temperature": 0.2},
                       "souffle_pout": True, "degen_repeat": True,
@@ -134,7 +134,7 @@ async def run(binary, expected_hash, check_logs=False):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith("SOUFFLE_")}
             environment.update(SOUFFLE_PROXY_HOST="127.0.0.1", SOUFFLE_PROXY_PORT=str(port),
-                SOUFFLE_HTTP3="1", SOUFFLE_BROTLI="0", SOUFFLE_INSECURE_TLS="1",
+                SOUFFLE_HTTP3="1", SOUFFLE_ZSTD="1", SOUFFLE_ZSTD_MIN="1", SOUFFLE_INSECURE_TLS="1",
                 SOUFFLE_CONNECT_TIMEOUT="5", SOUFFLE_READ_TIMEOUT="5",
                 SOUFFLE_MAX_RETRY="3",
                 NATIVE_H3_SMOKE_KEY="local-synthetic-key")
@@ -176,7 +176,7 @@ async def run(binary, expected_hash, check_logs=False):
                         ("?error=400", True, ERROR400, 400),
                         ("?error=retryable", False, BUFFERED, 200),
                     ]:
-                        payload = '{"model":"deepseek-souffle","input":' + INPUT
+                        payload = '{"model":"synthetic-caller-model","input":' + INPUT
                         payload += ',"stream":' + str(streaming).lower() + '}'
                         if "error=retryable" in suffix:
                             payload = payload[:-1] + ',"prompt_cache_key":"hermes-synthetic-scope"}'
@@ -206,13 +206,20 @@ async def run(binary, expected_hash, check_logs=False):
                 assert len(set(retry_keys)) == 1, retry_keys
                 assert all(record[2] == retry_records[0][2] for record in retry_records), retry_records
                 assert not fixture_errors, fixture_errors
-                for path, headers, raw_body, payload in records:
+                for path, headers, raw_body, payload, wire_body in records:
                     assert path.startswith("/custom/v1/responses"), path
                     assert INPUT.encode() in raw_body, raw_body
                     assert payload["model"] == "fixture-model", payload
                     assert "messages" not in payload, payload
                     assert headers["authorization"] == "Bearer local-synthetic-key"
                     assert headers["accept-encoding"] == "identity"
+                    if path.split("?", 1)[0].endswith("/responses"):
+                        assert headers.get("content-encoding") == "zstd", (path, headers)
+                        assert len(wire_body) < len(raw_body), "Zstd upload did not shrink"
+                    elif headers.get("content-encoding") == "zstd":
+                        assert len(wire_body) < len(raw_body), "auxiliary Zstd upload did not shrink"
+                    else:
+                        assert "content-encoding" not in headers, headers
                     assert headers["user-agent"] == "native-h3-synthetic-smoke"
                     assert headers["openai-project"] == "fixture-project"
                     if "/compact?" in path or "/input_tokens?" in path:
@@ -238,7 +245,7 @@ async def run(binary, expected_hash, check_logs=False):
                     "checks": ["buffered-byte-identity", "tool-only-sse-byte-identity",
                         "unknown-event-preserved", "compact", "input-tokens", "400-no-retry",
                         "native-429-500-retry", "retry-stable-session-key", "startup-feature-flags",
-                        "raw-input-preserved", "stateless-policy", "usage", "header-forwarding"],
+                        "zstd-upload", "raw-input-preserved", "stateless-policy", "usage", "header-forwarding"],
                     "stats": stats, "completion_logs": completion_logs}, ensure_ascii=True))
             finally:
                 if process.poll() is None:
