@@ -19,7 +19,7 @@ async fn nayumi_zstd_filters_before_encoding_and_preserves_large_raw_input_on_h2
                 let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
                 let config = Arc::get_mut(&mut slot.config).unwrap();
                 config.zstd_enabled = true;
-                config.zstd_min_bytes = 1024;
+                config.zstd_min_bytes = ZSTD_MIN_BYTES;
             }
             let response = build_router(state)
                 .oneshot(request("/responses", &source))
@@ -33,22 +33,100 @@ async fn nayumi_zstd_filters_before_encoding_and_preserves_large_raw_input_on_h2
             assert_eq!(records.len(), 1);
             let record = &records[0];
             assert_eq!(record.headers[header::CONTENT_ENCODING], "zstd");
+            assert_eq!(record.headers[header::ACCEPT_ENCODING], "identity");
             assert_eq!(
                 record.headers[header::CONTENT_LENGTH],
                 record.body.len().to_string()
             );
-            let mut decoder =
-                mzstd::Decompressor::default();
+            let mut decoder = mzstd::Decompressor::default();
             let decoded = decoder.decompress(&record.body).unwrap();
             let body: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&decoded).unwrap();
-            assert_eq!(body["input"].get(), original["input"].get());
-            assert!(!body.contains_key("thread_id"));
+            let mut expected = original.clone();
+            expected.remove("thread_id");
             if rotate {
                 let key: String = serde_json::from_str(body["prompt_cache_key"].get()).unwrap();
                 assert_ne!(key, "scope");
                 assert!(!key.is_empty());
+                expected.insert("prompt_cache_key".into(), body["prompt_cache_key"].clone());
             } else {
-                assert!(!body.contains_key("prompt_cache_key"));
+                expected.remove("prompt_cache_key");
+            }
+            expected.insert("model".into(), RawValue::from_string("\"Souffle-6.1\"".into()).unwrap());
+            for (key, value) in [
+                ("include", json!(["reasoning.encrypted_content"])),
+                ("reasoning", json!({"summary":"detailed"})),
+                ("store", json!(false)),
+            ] {
+                expected.insert(key.into(), RawValue::from_string(value.to_string()).unwrap());
+            }
+            let mut expected_body = Vec::new();
+            serde_json::to_writer(&mut expected_body, &expected).unwrap();
+            assert!(decoded == expected_body, "decoded native JSON must match exact expected body");
+        }
+    }
+}
+
+#[tokio::test]
+async fn nayumi_zstd_minimum_keeps_small_native_body_raw_on_h2_and_h3() {
+    let source = r#"{"input":"tiny","model":"wrong"}"#;
+    for http3 in [false, true] {
+        let (mut state, captured, _fixture) = native_fixture(http3, ok_reply()).await;
+        {
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            let config = Arc::get_mut(&mut slot.config).unwrap();
+            config.zstd_enabled = true;
+            config.zstd_min_bytes = ZSTD_MIN_BYTES;
+        }
+        let response = build_router(state)
+            .oneshot(request("/responses", source))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].headers.contains_key(header::CONTENT_ENCODING));
+        let body: Value = serde_json::from_slice(&records[0].body).unwrap();
+        assert_eq!(body, json!({
+            "input":"tiny","model":"Souffle-6.1","store":false,
+            "include":["reasoning.encrypted_content"],"reasoning":{"summary":"detailed"}
+        }));
+    }
+}
+
+#[tokio::test]
+async fn nayumi_zstd_native_retry_reuses_identical_frame_and_keeps_400_terminal_on_h2_and_h3() {
+    let source = json!({"input":"synthetic native retry input ".repeat(256)}).to_string();
+    for http3 in [false, true] {
+        for (status, attempts) in [(500, 2), (400, 1)] {
+            let (mut state, captured, _fixture) = native_fixture(http3, Reply {
+                status,
+                headers: vec![("content-type", "application/json")],
+                chunks: vec![Bytes::from_static(br#"{"error":{"message":"synthetic retry"}}"#)],
+            }).await;
+            {
+                let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+                let config = Arc::get_mut(&mut slot.config).unwrap();
+                config.zstd_enabled = true;
+                config.zstd_min_bytes = ZSTD_MIN_BYTES;
+                config.max_retry = 2;
+            }
+            let response = build_router(state)
+                .oneshot(request("/responses", &source)).await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let records = captured.lock().unwrap();
+            assert_eq!(records.len(), attempts);
+            for record in records.iter() {
+                assert_eq!(record.headers[header::CONTENT_ENCODING], "zstd");
+                assert_eq!(record.headers[header::CONTENT_LENGTH], record.body.len().to_string());
+                assert_eq!(record.headers[header::ACCEPT_ENCODING], "identity");
+                assert_eq!(record.body, records[0].body, "native retry reuses its exact frame");
+                let decoded = mzstd::Decompressor::default().decompress(&record.body).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), json!({
+                    "input":"synthetic native retry input ".repeat(256),"model":"Souffle-6.1",
+                    "store":false,"include":["reasoning.encrypted_content"],"reasoning":{"summary":"detailed"}
+                }));
             }
         }
     }

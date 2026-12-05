@@ -189,13 +189,8 @@ struct Preset {
     /// Opt-in verbatim repetition-loop guard (glued/spaced word or short-phrase
     /// runaways across reasoning_content and content). Absent or false = off.
     degen_repeat: bool,
-    /// Whole-feature zstd opt-in, preset field (config.json `zstd`,
-    /// owner ruling 2026-10-08 late night): true = compress outbound request
-    /// bodies (`Content-Encoding: zstd`) with the automatic size-escalating
-    /// quality curve; absent/false = NO compression at all (raw passthrough,
-    /// the pre-zstd behavior). Deliberately a single yes/no line — the
-    /// relay's upload throttle (13-14 KB/s owner-measured) is a property of
-    /// throttled upstream deployments, not of the proxy in general.
+    /// Opt-in fixed level-10 Zstandard request compression (`zstd` in config.json).
+    /// Absent/false leaves outbound bodies raw; SOUFFLE_ZSTD=0/1 can override.
     zstd: Option<bool>,
     /// Opt-in HTTP/3 (QUIC / RFC 9114) transport engine:
     /// true = use HTTP/3 client; false/absent = use HTTP/2 client (the default).
@@ -559,13 +554,9 @@ struct Config {
     /// error/diagnostic bodies. A 1M-token chat request is ~4 MB of JSON, so the
     /// 64 MB default is generous headroom; the point is that it is FINITE.
     max_body_bytes: usize,
-    /// Zstd compression of the OUTBOUND request body (upload-throttle
-    /// mitigation, 2026-10-08). The box->relay uplink is the bottleneck
-    /// (~4.7 KB/s measured: a 200KB body uploads ~43s, and with generation
-    /// time on top the relay's Cloudflare edge hits its 100s proxy window ->
-    /// 524). Verified against the live upstream with a direct probe: the relay
-    /// decodes Content-Encoding: zstd request bodies correctly (HTTP 200,
-    /// authentic conversation probe: 224376B -> 63507B wire, 28.3% at q9).
+    /// Fixed-level Zstandard compression of the outbound request body.
+    /// Compression runs through spawn_blocking; bodies below the configured
+    /// minimum and any non-shrinking or failed encode remain raw.
     zstd_enabled: bool,
     /// Bodies below this stay uncompressed (SOUFFLE_ZSTD_MIN, default 1KB).
     zstd_min_bytes: usize,
@@ -622,6 +613,14 @@ fn env_timeout(name: &str, default_secs: f64) -> Duration {
     }
 }
 
+fn resolve_zstd_enabled(preset: Option<bool>, value: Option<&str>) -> bool {
+    match value {
+        Some("0") => false,
+        Some("1") => true,
+        _ => preset.unwrap_or(false),
+    }
+}
+
 impl Config {
     /// Build the runtime config from a resolved preset. Host/port/timeouts stay
     /// env-tunable; model/inject/upstream/key come from the preset. Exits fatally
@@ -662,11 +661,10 @@ impl Config {
         // upstream relays, not of the proxy in general). SOUFFLE_ZSTD=0
         // force-disables and =1 force-enables as an env override; unset =
         // the preset's choice.
-        let zstd_enabled = match env::var("SOUFFLE_ZSTD").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => preset.zstd.unwrap_or(false),
-        };
+        let zstd_enabled = resolve_zstd_enabled(
+            preset.zstd,
+            env::var("SOUFFLE_ZSTD").ok().as_deref(),
+        );
         // In-Content CoT folding: SOUFFLE_POUT=1/true or 0/false env override;
         // unset = preset's choice.
         let souffle_pout = match env::var("SOUFFLE_POUT").as_deref() {
@@ -684,7 +682,7 @@ impl Config {
         let zstd_min_bytes = env::var("SOUFFLE_ZSTD_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1024);
+            .unwrap_or(ZSTD_MIN_BYTES);
         // Repetition-loop guard: preset opt-in only (no env override).
         let degen_repeat = preset.degen_repeat;
 
@@ -3426,6 +3424,7 @@ fn push_member_sep(buf: &mut Vec<u8>, first: &mut bool) {
 // Outbound body compression
 // ---------------------------------------------------------------------------
 const ZSTD_LEVEL: i32 = 10;
+const ZSTD_MIN_BYTES: usize = 1024;
 const ZSTD_MAX_RETENTION: usize = 4 * 1024 * 1024;
 
 struct OutboundBody {
@@ -3441,8 +3440,6 @@ fn release_uncompressed_replay(replay: &mut Option<Bytes>, is_zstd: bool, model_
     if is_zstd && !model_patch_possible { *replay = None; }
 }
 
-fn zstd_source_size_param(raw_len: usize) -> u64 { raw_len as u64 }
-
 thread_local! {
     static THREAD_ZSTD_COMPRESSOR: std::cell::RefCell<Option<mzstd::Compressor>> =
         const { std::cell::RefCell::new(None) };
@@ -3450,7 +3447,7 @@ thread_local! {
 
 fn zstd_params_for(raw_len: usize) -> Result<mzstd::CompressionParams, String> {
     let level = mzstd::Level::try_from(ZSTD_LEVEL).map_err(|e| format!("invalid level: {e}"))?;
-    let params = mzstd::CompressionParams::for_level(level, zstd_source_size_param(raw_len), 0);
+    let params = mzstd::CompressionParams::for_level(level, raw_len as u64, 0);
     let hash_log = params.hash_log().ok_or_else(|| "zstd level has no resolved hash log".to_string())?;
     Ok(params.with_hash_log(hash_log.saturating_sub(1)))
 }
@@ -6953,7 +6950,7 @@ mod tests {
             degen_repeat,
             max_body_bytes: 1024 * 1024,
             zstd_enabled: false,
-            zstd_min_bytes: 1024,
+            zstd_min_bytes: ZSTD_MIN_BYTES,
             api_keys: vec!["sk-test".to_string()],
             auth_headers: vec![HeaderValue::from_static("Bearer sk-test")],
             preset_name: "test-preset".to_string(),
@@ -7529,15 +7526,18 @@ mod tests {
         assert!(comp.len() < body.len());
         let mut decoder = mzstd::Decompressor::default();
         assert_eq!(decoder.decompress(&comp).unwrap(), body.as_bytes());
-        assert_eq!(zstd_source_size_param(0), 0);
-        assert_eq!(zstd_source_size_param(1), 1);
-        assert_eq!(zstd_source_size_param(4 * 1024 * 1024), 4 * 1024 * 1024);
-        assert_ne!(zstd_params_for(1).unwrap().hash_log().unwrap(), zstd_params_for(1024).unwrap().hash_log().unwrap());
-        let level = mzstd::Level::try_from(ZSTD_LEVEL).unwrap();
-        let base = mzstd::CompressionParams::for_level(level, 1024, 0);
-        let adjusted = zstd_params_for(1024).unwrap();
-        assert_eq!(adjusted.hash_log(), base.hash_log().map(|v| v.saturating_sub(1)));
-        assert_eq!(adjusted.window_log(), base.window_log());
+        let level = mzstd::Level::try_from(10).unwrap();
+        for boundary in [1, 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024,
+                         256 * 1024, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024,
+                         4 * 1024 * 1024, 8 * 1024 * 1024, 64 * 1024 * 1024] {
+            for raw_len in [boundary - 1, boundary, boundary + 1] {
+                let base = mzstd::CompressionParams::for_level(level, raw_len as u64, 0);
+                let expected = base.with_hash_log(base.hash_log().unwrap() - 1);
+                assert_eq!(zstd_params_for(raw_len).unwrap(), expected, "source size {raw_len}");
+                assert!(expected.window_log().unwrap() <= 22, "do not force a larger window");
+            }
+        }
+        assert_eq!(ZSTD_LEVEL, 10);
         assert_eq!(ZSTD_MAX_RETENTION, 4 * 1024 * 1024);
     }
 
@@ -7549,7 +7549,7 @@ mod tests {
         match zstd_compress_bytes(&data) { Ok(Some(comp)) => assert!(comp.len() < data.len()), Ok(None) => {}, Err(e) => panic!("encoder error: {e}") }
         let small = zstd_params_for(16 * 1024).unwrap();
         let large = zstd_params_for(4 * 1024 * 1024).unwrap();
-        assert!(large.window_log() >= small.window_log());
+        assert!(large.window_log() > small.window_log());
         assert_eq!(ZSTD_LEVEL, 10);
     }
 
@@ -7558,8 +7558,42 @@ mod tests {
         let state = make_test_app_state("http://127.0.0.1:1/v1", false, 1);
         let mut config = (*state.slots[0].config).clone();
         config.zstd_enabled = true;
-        config.zstd_min_bytes = 1024;
+        config.zstd_min_bytes = ZSTD_MIN_BYTES;
         let input = Bytes::from_static(br#"{"small":true}"#);
+        let output = prep_outbound_body(&config, input.clone(), "test").await;
+        assert_eq!(output.bytes, input);
+        assert!(!output.is_zstd);
+        assert_eq!(config.zstd_min_bytes, ZSTD_MIN_BYTES);
+        for len in [ZSTD_MIN_BYTES - 1, ZSTD_MIN_BYTES, ZSTD_MIN_BYTES + 1] {
+            let input = Bytes::from(vec![b'a'; len]);
+            let output = prep_outbound_body(&config, input.clone(), "test").await;
+            assert_eq!(output.is_zstd, len >= ZSTD_MIN_BYTES, "minimum boundary {len}");
+            if output.is_zstd {
+                assert_eq!(mzstd::Decompressor::default().decompress(&output.bytes).unwrap(), input);
+            } else { assert_eq!(output.bytes, input); }
+        }
+        config.zstd_enabled = false;
+        let input = Bytes::from(vec![b'a'; 8192]);
+        let output = prep_outbound_body(&config, input.clone(), "test").await;
+        assert_eq!(output.bytes, input);
+        assert!(!output.is_zstd);
+    }
+
+    #[tokio::test]
+    async fn zstd_incompressible_payload_falls_back_to_exact_raw_bytes() {
+        let state = make_test_app_state("http://127.0.0.1:1/v1", false, 1);
+        let mut config = (*state.slots[0].config).clone();
+        config.zstd_enabled = true;
+        config.zstd_min_bytes = 1;
+        let mut input = Vec::with_capacity(64 * 1024);
+        let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..8192 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            input.extend_from_slice(&x.to_le_bytes());
+        }
+        let input = Bytes::from(input);
         let output = prep_outbound_body(&config, input.clone(), "test").await;
         assert_eq!(output.bytes, input);
         assert!(!output.is_zstd);
@@ -7567,14 +7601,64 @@ mod tests {
 
     #[test]
     fn zstd_tls_reconfigure_does_not_carry_state_across_mixed_sizes() {
-        let small = b"small repeated payload ".repeat(2048);
-        let large = b"large repeated payload with a distinct source size ".repeat(32 * 1024);
-        let first_large = zstd_compress_bytes(&large).unwrap().unwrap();
-        let _small = zstd_compress_bytes(&small).unwrap().unwrap();
-        let second_large = zstd_compress_bytes(&large).unwrap().unwrap();
-        assert_eq!(first_large, second_large);
-        let mut decoder = mzstd::Decompressor::default();
-        assert_eq!(decoder.decompress(&second_large).unwrap(), large);
+        THREAD_ZSTD_COMPRESSOR.with(|cell| *cell.borrow_mut() = None);
+        let mut frames = Vec::new();
+        let mut address = None;
+        for size in [2048, 128 * 1024, 6 * 1024 * 1024, 8192, 256 * 1024, 2048] {
+            let data = b"independent frame source; ".iter().copied().cycle().take(size).collect::<Vec<_>>();
+            let frame = zstd_compress_bytes(&data).unwrap().unwrap();
+            THREAD_ZSTD_COMPRESSOR.with(|cell| {
+                let borrow = cell.borrow();
+                let compressor = borrow.as_ref().unwrap();
+                let current = compressor as *const mzstd::Compressor;
+                if let Some(first) = address { assert_eq!(first, current, "reuse the TLS compressor"); }
+                address = Some(current);
+                assert_eq!(compressor.retention(), mzstd::RetentionPolicy::Bounded { max_bytes: ZSTD_MAX_RETENTION });
+                assert!(compressor.retained_bytes() <= ZSTD_MAX_RETENTION, "bound retained capacity, not peak memory");
+                assert_eq!(compressor.backend(), mzstd::Backend::default());
+                assert_eq!(compressor.config().level().get(), 10);
+                assert_eq!(compressor.config().params(), zstd_params_for(size).unwrap());
+            });
+            let decoded = mzstd::Decompressor::default().decompress(&frame).unwrap();
+            assert_eq!(decoded, data);
+            frames.push(frame);
+        }
+        assert_eq!(frames.first(), frames.last(), "independent same-input frames are deterministic after mixed sizes");
+    }
+
+    #[test]
+    fn zstd_default_window_reaches_distant_matches_without_enlarging_history() {
+        let mut x = 0x7F4A_7C15_9E37_79B9u64;
+        let mut prefix = Vec::with_capacity(128 * 1024);
+        for _ in 0..16 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            prefix.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut data = prefix.clone();
+        data.resize(data.len() + 2 * 1024 * 1024, b' ');
+        data.extend_from_slice(&prefix);
+        assert_eq!(zstd_params_for(data.len()).unwrap().window_log(), Some(22));
+        let frame = zstd_compress_bytes(&data).unwrap().unwrap();
+        assert!(frame.len() < prefix.len() + 32 * 1024, "must reuse the distant random prefix instead of storing it twice");
+        assert_eq!(mzstd::Decompressor::default().decompress(&frame).unwrap(), data);
+    }
+
+    #[test]
+    fn zstd_env_override_is_exact_and_preserves_preset_optin() {
+        for preset in [None, Some(false), Some(true)] {
+            for (value, expected) in [
+                (None, preset.unwrap_or(false)),
+                (Some("0"), false),
+                (Some("1"), true),
+                (Some("true"), preset.unwrap_or(false)),
+                (Some("false"), preset.unwrap_or(false)),
+                (Some("invalid"), preset.unwrap_or(false)),
+            ] {
+                assert_eq!(resolve_zstd_enabled(preset, value), expected);
+            }
+        }
     }
 
     #[test]
@@ -7585,13 +7669,24 @@ mod tests {
         assert_eq!(Preset::from_value("t", &bare).unwrap().zstd, None);
         let off = json!({"name":"t","model":"m","upstream_bases":["https://x.invalid/v1"],"zstd":false});
         assert_eq!(Preset::from_value("t", &off).unwrap().zstd, Some(false));
+        for invalid in [json!(null), json!("yes"), json!(1), json!({}), json!([])] {
+            let mut bad = bare.clone();
+            bad["zstd"] = invalid;
+            let error = Preset::from_value("typed-zstd", &bad).unwrap_err();
+            assert!(error.contains("typed-zstd") && error.contains("zstd") && error.contains("boolean"));
+        }
     }
 
     #[test]
     fn legacy_brotli_preset_is_rejected_with_zstd_migration_error() {
-        let v = json!({"name":"legacy-brotli-test","model":"m","upstream_bases":["https://x.invalid/v1"],"brotli":true});
-        let error = Preset::from_value("legacy-brotli-test", &v).unwrap_err();
-        assert!(error.contains("brotli") && error.contains("zstd") && error.contains("migrat"));
+        for legacy_value in [json!(true), json!(false), json!(null), json!("yes")] {
+            for zstd in [None, Some(json!(true)), Some(json!(false))] {
+                let mut v = json!({"model":"m","upstream_bases":["https://x.invalid/v1"],"brotli":legacy_value});
+                if let Some(value) = zstd { v["zstd"] = value; }
+                let error = Preset::from_value("legacy-test", &v).unwrap_err();
+                assert!(error.contains("legacy-test") && error.contains("brotli") && error.contains("zstd") && error.contains("migrat"));
+            }
+        }
     }
 
     #[test]
@@ -9870,6 +9965,8 @@ mod tests {
             "z-ai/model-c-long".to_string(),
         ];
         cfg.models_raw = models_to_raw(&cfg.models).unwrap();
+        cfg.zstd_enabled = true;
+        cfg.zstd_min_bytes = 1;
         cfg.prepend_raw = Some(prep.to_string());
         cfg.prepend_messages = vec![json!({"role": "system", "content": "sys"})];
         cfg.append_raw = Some(app.to_string());
@@ -9924,6 +10021,7 @@ mod tests {
 
         let captured = bodies.lock().unwrap();
         assert_eq!(captured.len(), 3, "each attempt must send a body");
+        let mut decoder = mzstd::Decompressor::default();
         // Distinct correct bodies on every attempt prove the real dispatch path
         // patched its recorded span; there is no raw-map reserialization fallback.
         for (idx, model) in ["model-a", "model-b", "z-ai/model-c-long"]
@@ -9942,12 +10040,13 @@ mod tests {
             let mut reference_buf = Vec::new();
             serde_json::to_writer(&mut reference_buf, &reference).unwrap();
 
+            let decoded = decoder.decompress(&captured[idx]).unwrap();
             assert_eq!(
-                captured[idx],
+                decoded,
                 reference_buf,
-                "attempt {idx} body differs from the full-serialize reference"
+                "attempt {idx} decoded zstd body differs from the full-serialize reference"
             );
-            let parsed: Value = serde_json::from_slice(&captured[idx]).unwrap();
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
             assert_eq!(parsed["model"], *model);
             assert_eq!(parsed["messages"].as_array().unwrap().len(), 3);
             assert_eq!(parsed["messages"][0]["role"], "system");
