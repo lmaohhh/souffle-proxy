@@ -6,7 +6,7 @@
       "model": "z-ai/glm-5.3",
       "key_env": "SOUFFLE_API_KEY",
       "upstream_bases": ["https://api.soufflotheque.internal/v1"],
-      "brotli": true,
+      "zstd": true,
       "inject": {
         "thinking": { "type": "enabled", "clear_thinking": false },
         "reasoning_effort": "max"
@@ -67,7 +67,7 @@
       "key_env": "SOUFFLE_API_KEY",
       "upstream_bases": ["https://api.soufflotheque.internal/v1"],
       "http3": true,
-      "brotli": true,
+      "zstd": true,
       "souffle_pout": true,
       "inject": {
         "thinking": { "type": "enabled", "clear_thinking": false },
