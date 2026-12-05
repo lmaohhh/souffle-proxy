@@ -1,7 +1,7 @@
 """Synthetic Zstandard acceptance fixtures; never provider or captured traffic.
 
 Offline checks: python -m unittest tests.e2e.zstd_artifact_smoke -v
-Artifact checks are added below; they require an explicit owner-built binary.
+Artifact acceptance runs only when an explicit owner-built --binary is supplied; it uses synthetic loopback peers.
 """
 
 import argparse
@@ -47,9 +47,10 @@ class TestStrictDecoder(unittest.TestCase):
                 self.assertEqual(mock.decompress_if_needed(self.synthetic, encoding)[0], self.synthetic)
                 self.assertEqual(mock.decompress_if_needed(b"", encoding), (b"", None))
 
-    def test_mislabeled_raw_json_is_not_accepted(self):
-        with self.assertRaises(zstandard.ZstdError):
-            mock.decompress_if_needed(self.synthetic, "zstd")
+    def test_mislabeled_raw_json_and_empty_advertised_frame_are_not_accepted(self):
+        for body in (self.synthetic, b""):
+            with self.subTest(body_length=len(body)), self.assertRaises(zstandard.ZstdError):
+                mock.decompress_if_needed(body, "zstd")
 
     def test_truncated_frames_are_not_accepted(self):
         frame = zstandard.ZstdCompressor().compress(self.synthetic)
