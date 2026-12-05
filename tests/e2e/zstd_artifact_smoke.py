@@ -415,6 +415,43 @@ def argument_parser():
     return parser
 
 
+class TestSyntheticFixtures(unittest.TestCase):
+    def test_boundaries_are_outbound_sizes_and_preserve_raw_values(self):
+        for route in ("/v1/messages", "/v1/responses", "/v1/responses/compact",
+                      "/v1/responses/input_tokens", "/v1/chat/completions"):
+            for size in (1023, 1024):
+                with self.subTest(route=route, size=size):
+                    source, expected = synthetic_body(route, size)
+                    self.assertEqual(len(expected), size)
+                    self.assertEqual(json.loads(source)["model"], "synthetic-caller")
+                    self.assertEqual(json.loads(expected)["model"], "synthetic-model")
+                    self.assertIn(RAW_OPAQUE, expected)
+                    self.assertIn(RAW_INPUT if "responses" in route else RAW_MESSAGES, expected)
+                    self.assertLess(len(zstandard.ZstdCompressor(level=10).compress(expected)), size)
+
+    def test_tiny_min1_fixture_really_expands(self):
+        expected = b'{"model":"synthetic-model"}'
+        self.assertGreater(len(expected), 1)
+        self.assertGreater(len(zstandard.ZstdCompressor(level=10).compress(expected)), len(expected))
+
+    def test_cli_transport_selection_and_default(self):
+        parser = argument_parser()
+        for choice in ("h2", "h3", "both"):
+            self.assertEqual(parser.parse_args(["--binary", __file__, "--protocol", choice]).protocol, choice)
+        self.assertEqual(parser.parse_args(["--binary", __file__]).protocol, "both")
+
+    def test_malformed_digest_is_not_normalized_or_accepted(self):
+        for value in ("A" * 63, "G" * 64, " " + "A" * 64, "A" * 64 + " "):
+            with self.subTest(length=len(value)), self.assertRaises(argparse.ArgumentTypeError):
+                sha256_arg(value)
+        self.assertEqual(sha256_arg("ab" * 32), "AB" * 32)
+
+    def test_digest_mismatch_fails_before_any_artifact_or_server_starts(self):
+        # This file is only hashed, never executed as an artifact.
+        with self.assertRaisesRegex(AssertionError, "artifact SHA-256 mismatch"):
+            asyncio.run(run(Path(__file__), "0" * 64))
+
+
 if __name__ == "__main__":
     args = argument_parser().parse_args()
     asyncio.run(run(args.binary, args.expected_sha256, args.protocol))
