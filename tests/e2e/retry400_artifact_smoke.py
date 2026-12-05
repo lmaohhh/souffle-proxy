@@ -1,4 +1,4 @@
-"""Verify retry-400 in an explicit artifact using synthetic H2/H3 loopback peers."""
+"""Verify Zstd changed-model retry-400 using synthetic H2/H3 loopback peers."""
 
 import argparse
 import asyncio
@@ -36,8 +36,8 @@ async def run(binary, expected_hash):
     async def h2_dispatch(self, stream_id, headers, wire_body):
         body, payload = mock.decompress_if_needed(wire_body, headers.get("content-encoding", ""))
         captures["h2"].append((headers, body, payload))
-        if len(captures["h2"]) == 1:
-            self.send_headers(stream_id, 400, "application/json")
+        if len(captures["h2"]) <= 2:
+            self.send_headers(stream_id, 400 if len(captures["h2"]) == 1 else 500, "application/json")
             await self.send_data(stream_id, ERROR400, end_stream=True)
             return
         await original_h2(self, stream_id, headers, wire_body)
@@ -50,10 +50,10 @@ async def run(binary, expected_hash):
                 wire_body = bytes(self.stream_bodies.get(stream_id, b""))
                 body, payload = mock.decompress_if_needed(wire_body, headers.get("content-encoding", ""))
                 captures["h3"].append((headers, body, payload))
-                if len(captures["h3"]) == 1:
+                if len(captures["h3"]) <= 2:
                     self.stream_headers.pop(stream_id, None)
                     self.stream_bodies.pop(stream_id, None)
-                    self._http.send_headers(stream_id, [(b":status", b"400"),
+                    self._http.send_headers(stream_id, [(b":status", b"400" if len(captures["h3"]) == 1 else b"500"),
                                                         (b"content-type", b"application/json")])
                     self._http.send_data(stream_id, ERROR400, end_stream=True)
                     self.transmit()
@@ -76,19 +76,21 @@ async def run(binary, expected_hash):
                 executable = sandbox / binary.name
                 shutil.copy2(binary, executable)
                 assert hashlib.sha256(executable.read_bytes()).hexdigest().upper() == digest
-                preset = {"model": "fixture-model", "api_mode": "chat_completions",
+                preset = {"model": ["synthetic-model-a", "synthetic-model-b-long", "synthetic-model-c"],
+                          "api_mode": "chat_completions",
                           "key_env": "RETRY400_SMOKE_KEY", "http3": protocol == "h3",
                           "upstream_bases": [f"https://127.0.0.1:{server.port}/custom/v1"],
-                          "inject": {}, "brotli": False}
+                          "inject": {}, "zstd": True}
                 (sandbox / "config.json").write_text(json.dumps({"default": "fixture",
                     "presets": {"fixture": preset}}), encoding="utf-8")
                 environment = {key: value for key, value in os.environ.items()
                                if not key.startswith("SOUFFLE_")}
                 port = get_free_port()
                 environment.update(SOUFFLE_PROXY_HOST="127.0.0.1", SOUFFLE_PROXY_PORT=str(port),
-                    SOUFFLE_HTTP3="1" if protocol == "h3" else "0", SOUFFLE_BROTLI="0",
+                    SOUFFLE_HTTP3="1" if protocol == "h3" else "0",
+                    SOUFFLE_ZSTD="1", SOUFFLE_ZSTD_MIN="1",
                     SOUFFLE_INSECURE_TLS="1", SOUFFLE_CONNECT_TIMEOUT="5", SOUFFLE_READ_TIMEOUT="5",
-                    SOUFFLE_MAX_RETRY="2", RETRY400_SMOKE_KEY="local-synthetic-key")
+                    SOUFFLE_MAX_RETRY="3", RETRY400_SMOKE_KEY="local-synthetic-key")
                 process = subprocess.Popen([str(executable), "--headless", "--preset", "fixture"],
                     cwd=directory, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
@@ -109,18 +111,22 @@ async def run(binary, expected_hash):
                                                      headers={"content-type": "application/json"})
                         assert response.status_code == 200, (protocol, response.status_code, response.text)
                         assert response.json()["choices"][0]["message"]["content"]
-                        assert len(captures[protocol]) == 2, (protocol, captures[protocol])
-                        assert captures[protocol][0][1] == captures[protocol][1][1], protocol
-                        for headers, _, payload in captures[protocol]:
+                        assert len(captures[protocol]) == 3, (protocol, len(captures[protocol]))
+                        for model, (headers, decoded, payload) in zip(preset["model"], captures[protocol]):
                             assert headers[":path"] == "/custom/v1/chat/completions", headers
                             assert headers["authorization"] == "Bearer local-synthetic-key"
-                            assert payload["model"] == "fixture-model", payload
+                            assert headers.get("content-encoding") == "zstd"
+                            assert payload["model"] == model, payload
+                            expected = ('{"messages":[ {"role":"user","content":"synthetic retry400 fixture"} ],'
+                                        + '"model":' + json.dumps(model)
+                                        + r',"opaque":{"encoded":"\\u0041"},"stream":false}').encode()
+                            assert decoded == expected, "changed-model retry body differs"
                             assert payload["opaque"] == {"encoded": "\\u0041"}, payload
                         stats = (await client.get("/stats")).json()
                         assert stats["total_requests"] == 1, stats
                         assert stats["success_count"] == 1 and stats["error_count"] == 0, stats
                         assert stats["active_requests"] == 0, stats
-                        results.append({"protocol": protocol, "upstream_statuses": [400, 200],
+                        results.append({"protocol": protocol, "upstream_statuses": [400, 500, 200],
                                         "attempts": len(captures[protocol]), "client_status": response.status_code,
                                         "stats": stats})
                 finally:
@@ -140,7 +146,7 @@ async def run(binary, expected_hash):
         mock.H3ServerProtocol = original_h3
     print(json.dumps({"result": "PASS", "fixture": "synthetic-loopback-only", "binary": str(binary),
                       "sha256": digest, "checks": ["actual-chat-400-retry-h2", "actual-chat-400-retry-h3",
-                      "retry-body-byte-identity", "model-rewrite", "bounded-attempts", "clean-lifecycle"],
+                      "zstd-upload", "changed-model-exact-retry-body", "model-rewrite", "bounded-attempts", "clean-lifecycle"],
                       "cases": results}, ensure_ascii=True))
     print("CLEANUP PASS: owned proxies stopped; temporary binary/config removed; no log files")
 

@@ -9,7 +9,7 @@ asserts the wire-level contract end to end:
   * max_tokens and the injected top-level `system` block reach the upstream
   * opaque caller JSON arrives byte-identically (raw escapes, number spelling)
   * streaming emits Anthropic event order and terminates on message_stop
-  * a 400 from upstream is retried only in a retry-400 build, byte-identically
+  * native upstream 400 stays terminal in every build, including retry-400
   * a terminal 4xx/5xx is surfaced to the caller, not swallowed
 
 Synthetic loopback only. No live provider, no real key, no runtime cutover.
@@ -34,8 +34,8 @@ sys.path.insert(0, str(REPO_ROOT))
 from tests.e2e import mock_upstream as mock  # noqa: E402
 from tests.e2e.proxy_process import get_free_port  # noqa: E402
 
-PRESET_MODEL = "claude-opus-5-5"
-SYSTEM_TEXT = "You are Claude Code, Anthropic's official CLI for Claude."
+PRESET_MODEL = "synthetic-messages-model"
+SYSTEM_TEXT = "Synthetic Messages acceptance system fixture; no provider traffic."
 # Raw JSON appended to the body. The proxy keeps the body as a key->RawValue map:
 # every VALUE survives byte-for-byte, but KEY ORDER is re-sorted (BTreeMap).
 # Asserting one contiguous span across two keys would fail on a correct proxy, so
@@ -113,9 +113,10 @@ async def run(binary, expected_hash, retry400):
     async def h2_dispatch(self, stream_id, headers, wire_body):
         decompressed, parsed = mock.decompress_if_needed(wire_body, headers.get("content-encoding", ""))
         if headers.get(":path", "").endswith("/messages"):
-            # A brotli-compressed upload must inflate to the exact caller bytes.
-            if headers.get("content-encoding"):
-                assert decompressed and decompressed != wire_body, "brotli body did not inflate"
+            # Require actual Zstd, not merely an enabled config flag.
+            assert headers.get("content-encoding") == "zstd"
+            assert len(wire_body) < len(decompressed), "Zstd body did not shrink"
+            assert headers["accept-encoding"] == "identity"
             captures.append((headers, decompressed, parsed))
             if len(captures) == 1:
                 self.send_headers(stream_id, 400, "application/json")
@@ -143,7 +144,7 @@ async def run(binary, expected_hash, retry400):
                 "api_mode": "messages",
                 "key_env": "MESSAGES_SMOKE_KEY",
                 "upstream_bases": [f"https://127.0.0.1:{server.port}/v1"],
-                "brotli": True,
+                "zstd": True,
                 "inject": {"system": [{"type": "text", "text": SYSTEM_TEXT}]},
             }
             (sandbox / "config.json").write_text(
@@ -153,7 +154,7 @@ async def run(binary, expected_hash, retry400):
             port = get_free_port()
             environment.update(
                 SOUFFLE_PROXY_HOST="127.0.0.1", SOUFFLE_PROXY_PORT=str(port),
-                SOUFFLE_BROTLI="1", SOUFFLE_INSECURE_TLS="1", SOUFFLE_CONNECT_TIMEOUT="5",
+                SOUFFLE_HTTP3="0", SOUFFLE_ZSTD="1", SOUFFLE_ZSTD_MIN="1", SOUFFLE_INSECURE_TLS="1", SOUFFLE_CONNECT_TIMEOUT="5",
                 SOUFFLE_READ_TIMEOUT="5", SOUFFLE_MAX_RETRY="3",
                 MESSAGES_SMOKE_KEY="local-synthetic-key")
             process = subprocess.Popen([str(executable), "--headless", "--preset", "messages"],
@@ -232,7 +233,7 @@ async def run(binary, expected_hash, retry400):
 
     checks = ["messages-route", "model-rewrite", "max-tokens", "injected-system",
               "opaque-byte-identity", "anthropic-event-order", "message-stop-terminal",
-              "brotli-upload"]
+              "zstd-upload"]
     checks.append("400-terminal-on-messages-wire-every-build")
     print(json.dumps({"result": "PASS", "fixture": "synthetic-loopback-only",
                       "binary": str(binary), "sha256": digest, "retry400": retry400,
@@ -245,6 +246,6 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--expected-sha256")
     parser.add_argument("--retry400", action="store_true",
-                        help="assert the transient-400 path was retried (retry-400 builds only)")
+                        help="label a retry-400 artifact; native 400 remains terminal in every build")
     args = parser.parse_args()
     asyncio.run(run(args.binary, args.expected_sha256, args.retry400))
