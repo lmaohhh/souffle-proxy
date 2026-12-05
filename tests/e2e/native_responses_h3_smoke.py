@@ -77,7 +77,7 @@ async def run(binary, expected_hash, check_logs=False):
                 wire = bytes(self.stream_bodies.pop(stream_id, b""))
                 body, payload = mock.decompress_if_needed(wire, headers.get("content-encoding", ""))
                 path = headers[":path"]
-                records.append((path, headers, body, payload))
+                records.append((path, headers, body, payload, wire))
                 status, content_type = 200, b"application/json"
                 if "error=400" in path:
                     status, response = 400, ERROR400
@@ -206,7 +206,7 @@ async def run(binary, expected_hash, check_logs=False):
                 assert len(set(retry_keys)) == 1, retry_keys
                 assert all(record[2] == retry_records[0][2] for record in retry_records), retry_records
                 assert not fixture_errors, fixture_errors
-                for path, headers, raw_body, payload in records:
+                for path, headers, raw_body, payload, wire_body in records:
                     assert path.startswith("/custom/v1/responses"), path
                     assert INPUT.encode() in raw_body, raw_body
                     assert payload["model"] == "fixture-model", payload
@@ -215,9 +215,9 @@ async def run(binary, expected_hash, check_logs=False):
                     assert headers["accept-encoding"] == "identity"
                     if path.split("?", 1)[0].endswith("/responses"):
                         assert headers.get("content-encoding") == "zstd", (path, headers)
-                        assert raw_body != body, "Zstd header did not identify a compressed body"
+                        assert len(wire_body) < len(raw_body), "Zstd upload did not shrink"
                     elif headers.get("content-encoding") == "zstd":
-                        assert raw_body != body, "auxiliary Zstd frame did not decompress"
+                        assert len(wire_body) < len(raw_body), "auxiliary Zstd upload did not shrink"
                     else:
                         assert "content-encoding" not in headers, headers
                     assert headers["user-agent"] == "native-h3-synthetic-smoke"
