@@ -655,12 +655,10 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(64 * 1024 * 1024);
-        // Outbound zstd (upload-throttle mitigation). OPT-IN per preset:
-        // config.json `"zstd": true` on the preset (owner ruling 2026-10-08
-        // late night — the throttle is a deployment property of throttled
-        // upstream relays, not of the proxy in general). SOUFFLE_ZSTD=0
-        // force-disables and =1 force-enables as an env override; unset =
-        // the preset's choice.
+        // Outbound Zstandard is opt-in via config.json `"zstd": true`.
+        // Whether compression helps depends on the deployment's upload path.
+        // SOUFFLE_ZSTD=0 force-disables and =1 force-enables; unset keeps the
+        // preset's choice. The encoder's level remains fixed at 10.
         let zstd_enabled = resolve_zstd_enabled(
             preset.zstd,
             env::var("SOUFFLE_ZSTD").ok().as_deref(),
