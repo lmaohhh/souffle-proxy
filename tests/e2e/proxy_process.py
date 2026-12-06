@@ -11,7 +11,6 @@ Manages isolated execution of the souffle_proxy binary under test:
   - Progressive testability capability checks (binary present, http3 supported)
 """
 
-import asyncio
 import json
 import os
 import shutil
@@ -22,7 +21,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, Optional, Any
 
 import httpx
 

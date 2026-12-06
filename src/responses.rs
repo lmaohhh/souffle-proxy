@@ -544,7 +544,6 @@ pub(crate) async fn raw_path(
         state,
         preset,
         payload,
-        raw_len,
         stream,
         req_id,
         t_start,

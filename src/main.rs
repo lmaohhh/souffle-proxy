@@ -10,7 +10,7 @@
 //!   - Degenerate-output guard (mid-stream & buffered verbatim repetition loop detector)
 //!   - Exponential backoff with jitter (1s → 2s → 4s → 8s → 16s)
 //!   - HTTP/2 stream reset & protocol error handling
-//!   - Request UUID correlation logging & runtime statistics (/stats)
+//!   - Random request-ID correlation logging & runtime statistics (/stats)
 //!   - Concurrency semaphore & graceful shutdown
 
 use std::collections::{BTreeMap, HashSet};
@@ -560,8 +560,7 @@ struct Config {
     zstd_enabled: bool,
     /// Bodies below this stay uncompressed (SOUFFLE_ZSTD_MIN, default 1KB).
     zstd_min_bytes: usize,
-    /// Round-robin key pool.  Always contains at least one entry.
-    api_keys: Vec<String>,
+    /// Round-robin authorization header pool. Always contains at least one entry.
     auth_headers: Vec<HeaderValue>,
     // From the resolved preset:
     preset_name: String,
@@ -727,7 +726,6 @@ impl Config {
             zstd_enabled,
             zstd_min_bytes,
             degen_repeat,
-            api_keys,
             auth_headers,
             preset_name: preset.name.clone(),
             models: preset.models.clone(),
@@ -807,8 +805,8 @@ fn retry_delay(attempt: usize) -> Duration {
 //
 // Design: a dedicated OS writer thread owns stdout; workers only do a bounded
 // try_send (lossy on overload — the documented tracing_appender shape). The
-// timestamp formatting (chrono's per-call timezone lookup) happens on the
-// writer thread. This preserves the stdout-only/no-disk invariant: it is a
+// timestamp formatting uses the cached Jiff timezone on the writer thread.
+// This preserves the stdout-only/no-disk invariant: it is a
 // logging-architecture change, not a file sink.
 // ---------------------------------------------------------------------------
 static LOG_TX: OnceLock<tokio::sync::mpsc::Sender<String>> = OnceLock::new();
@@ -1788,12 +1786,7 @@ fn make_json_response(status: StatusCode, body: Value) -> Response {
     resp
 }
 
-fn make_text_response(status: StatusCode, text: &str) -> Response {
-    // Every caller is a failure path. Emit the OpenAI error envelope rather than
-    // text/plain: SDKs parse {"error":{...}} and report decode errors otherwise.
-    make_error_response(status, text)
-}
-
+// Emit the OpenAI error envelope so SDKs can decode proxy failures.
 fn make_error_response(status: StatusCode, msg: &str) -> Response {
     let err_json = json!({
         "error": {
@@ -2007,7 +2000,7 @@ async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Re
                 ),
                 None,
             );
-            return make_text_response(
+            return make_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &format!(
                     "Request body of {} bytes exceeds the {} byte limit",
@@ -2030,7 +2023,7 @@ async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Re
                 } else {
                     StatusCode::BAD_REQUEST
                 };
-                return make_text_response(status, &msg);
+                return make_error_response(status, &msg);
             }
         };
 
@@ -2101,7 +2094,7 @@ async fn chat_completions_raw_path(
                     );
                 }
                 _ => {
-                    return make_text_response(
+                    return make_error_response(
                         StatusCode::BAD_REQUEST,
                         &format!("Malformed JSON: {}", e),
                     );
@@ -2280,7 +2273,7 @@ async fn chat_completions_raw_path(
         Ok(p) => p,
         Err(e) => {
             state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-            return make_text_response(
+            return make_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("Semaphore error: {}", e),
             );
@@ -2294,7 +2287,6 @@ async fn chat_completions_raw_path(
             map: payload,
             spliced_messages,
         },
-        raw_len,
         is_stream,
         req_id,
         t_start,
@@ -3380,7 +3372,7 @@ impl UpstreamPayload {
     }
 
     /// Estimated serialized length of the payload in JSON format.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn estimated_len(&self) -> usize {
         2 + self
             .map
@@ -3501,7 +3493,6 @@ async fn dispatch_upstream(
     state: Arc<AppState>,
     preset: Arc<PresetRuntime>,
     mut payload: UpstreamPayload,
-    _raw_len: usize,
     is_stream: bool,
     req_id: String,
     t_start: Instant,
@@ -3531,7 +3522,7 @@ async fn dispatch_upstream(
         Ok(span) => span,
         Err(e) => {
             state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-            return make_text_response(
+            return make_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("JSON serialize error: {}", e),
             );
@@ -3549,7 +3540,7 @@ async fn dispatch_upstream(
     );
     if model_patch_possible && model_span.is_none() {
         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-        return make_text_response(
+        return make_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Serialized payload is missing its model span",
         );
@@ -3586,7 +3577,7 @@ async fn dispatch_upstream(
             // bytes afresh; never share a replay body across model identities.
             let Some(current_bytes) = payload_bytes.clone() else {
                 state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                return make_text_response(
+                return make_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Serialized replay body is unavailable for model rotation",
                 );
@@ -3608,7 +3599,7 @@ async fn dispatch_upstream(
                 }
                 ModelPatch::NotFound => {
                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                    return make_text_response(
+                    return make_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Serialized replay body has no valid model span",
                     );
@@ -3716,7 +3707,7 @@ async fn dispatch_upstream(
             Ok(r) => r,
             Err(e) => {
                 state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                return make_text_response(
+                return make_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("Build request error: {}", e),
                 );
@@ -3992,7 +3983,7 @@ async fn dispatch_upstream(
                                     }
                                     log(&format!("Upstream stream reset (REFUSED/REJECTED) free-retry budget exhausted after {} tries", MAX_FREE_RETRIES), Some(&req_id));
                                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    return make_text_response(
+                                    return make_error_response(
                                         StatusCode::BAD_GATEWAY,
                                         "Upstream REFUSED_STREAM / H3_REQUEST_REJECTED retry budget exhausted",
                                     );
@@ -4020,7 +4011,7 @@ async fn dispatch_upstream(
                                         continue;
                                     } else {
                                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                        return make_text_response(
+                                        return make_error_response(
                                             StatusCode::BAD_GATEWAY,
                                             "Upstream stream reset CANCEL exhausted",
                                         );
@@ -4039,7 +4030,7 @@ async fn dispatch_upstream(
                                     }
                                     log(&format!("Upstream GOAWAY (NO_ERROR) free-retry budget exhausted after {} tries", MAX_FREE_RETRIES), Some(&req_id));
                                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    return make_text_response(
+                                    return make_error_response(
                                         StatusCode::BAD_GATEWAY,
                                         "Upstream GOAWAY retry budget exhausted",
                                     );
@@ -4066,7 +4057,7 @@ async fn dispatch_upstream(
                                         continue;
                                     } else {
                                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                        return make_text_response(
+                                        return make_error_response(
                                             StatusCode::BAD_GATEWAY,
                                             "Upstream overloaded (ENHANCE_YOUR_CALM / H3_EXCESSIVE_LOAD) exhausted",
                                         );
@@ -4079,7 +4070,7 @@ async fn dispatch_upstream(
                                     );
                                     preset.client.invalidate_if_same(conn_id).await;
                                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    return make_text_response(
+                                    return make_error_response(
                                         StatusCode::BAD_GATEWAY,
                                         &format!("Upstream H3 GOAWAY error_code={:#x}", error_code),
                                     );
@@ -4092,7 +4083,7 @@ async fn dispatch_upstream(
                                     );
                                     preset.client.invalidate_if_same(conn_id).await;
                                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    return make_text_response(
+                                    return make_error_response(
                                         StatusCode::BAD_GATEWAY,
                                         &format!("Upstream GOAWAY error_code={}", error_code),
                                     );
@@ -4106,7 +4097,7 @@ async fn dispatch_upstream(
                                         Some(&req_id),
                                     );
                                     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                    return make_text_response(
+                                    return make_error_response(
                                         StatusCode::BAD_GATEWAY,
                                         &format!("Upstream error: {}", other),
                                     );
@@ -4139,7 +4130,7 @@ async fn dispatch_upstream(
                                         continue;
                                     } else {
                                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                        return make_text_response(
+                                        return make_error_response(
                                             StatusCode::BAD_GATEWAY,
                                             &format!("Upstream first-chunk error: {}", other),
                                         );
@@ -4168,7 +4159,7 @@ async fn dispatch_upstream(
                                 continue;
                             } else {
                                 state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                                return make_text_response(
+                                return make_error_response(
                                     StatusCode::GATEWAY_TIMEOUT,
                                     "Upstream read timeout waiting for first chunk",
                                 );
@@ -4446,7 +4437,7 @@ async fn dispatch_upstream(
                         }
                         log(&format!("Upstream stream reset (REFUSED/REJECTED) free-retry budget exhausted after {} tries", MAX_FREE_RETRIES), Some(&req_id));
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             "Upstream REFUSED_STREAM / H3_REQUEST_REJECTED retry budget exhausted",
                         );
@@ -4469,7 +4460,7 @@ async fn dispatch_upstream(
                             continue;
                         } else {
                             state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                            return make_text_response(
+                            return make_error_response(
                                 StatusCode::BAD_GATEWAY,
                                 "Upstream stream reset CANCEL exhausted",
                             );
@@ -4488,7 +4479,7 @@ async fn dispatch_upstream(
                         }
                         log(&format!("Upstream GOAWAY (NO_ERROR) free-retry budget exhausted after {} tries", MAX_FREE_RETRIES), Some(&req_id));
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             "Upstream GOAWAY retry budget exhausted",
                         );
@@ -4515,7 +4506,7 @@ async fn dispatch_upstream(
                             continue;
                         } else {
                             state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                            return make_text_response(
+                            return make_error_response(
                                 StatusCode::BAD_GATEWAY,
                                 "Upstream overloaded (ENHANCE_YOUR_CALM / H3_EXCESSIVE_LOAD) exhausted",
                             );
@@ -4530,7 +4521,7 @@ async fn dispatch_upstream(
                             preset.client.invalidate_if_same(cid).await;
                         }
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             &format!("Upstream H3 GOAWAY error_code={:#x}", error_code),
                         );
@@ -4544,7 +4535,7 @@ async fn dispatch_upstream(
                             preset.client.invalidate_if_same(cid).await;
                         }
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             &format!("Upstream GOAWAY error_code={}", error_code),
                         );
@@ -4553,7 +4544,7 @@ async fn dispatch_upstream(
                         // Same terminal rule as the first-chunk arm: no retry, no eviction.
                         log(&format!("Upstream request rejected: {}", other), Some(&req_id));
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             &format!("Upstream error: {}", other),
                         );
@@ -4580,7 +4571,7 @@ async fn dispatch_upstream(
                             continue;
                         }
                         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                        return make_text_response(
+                        return make_error_response(
                             StatusCode::BAD_GATEWAY,
                             &format!("Upstream failure: {}", other),
                         );
@@ -4610,7 +4601,7 @@ async fn dispatch_upstream(
                     continue;
                 }
                 state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-                return make_text_response(
+                return make_error_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     "Upstream response-header timeout",
                 );
@@ -4619,7 +4610,7 @@ async fn dispatch_upstream(
     }
 
     state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-    make_text_response(StatusCode::BAD_GATEWAY, "All upstream attempts exhausted")
+    make_error_response(StatusCode::BAD_GATEWAY, "All upstream attempts exhausted")
 }
 
 /// Drops with the response body.  When the generator completes normally the
@@ -5792,6 +5783,8 @@ async fn main() {
             key_index: AtomicUsize::new(0),
         }));
     }
+    // Runtime slots own their config; release the startup-only preset copies.
+    drop(presets);
     // Configs are immutable and shared with the PresetRuntime instances;
     // keep an Arc clone of each for the startup banner below.
     let slot_configs: Vec<Arc<Config>> = slots.iter().map(|rt| rt.config.clone()).collect();
@@ -5909,7 +5902,7 @@ async fn main() {
             log_startup_features(cfg);
             log_upstreams(&format!("Slot {} upstream", slot_idx + 1), &cfg.upstream_bases);
             {
-                let n = cfg.api_keys.len();
+                let n = cfg.auth_headers.len();
                 if n > 1 {
                     log(
                         &format!("API keys: {} keys loaded, round-robin rotation enabled", n),
@@ -5968,7 +5961,7 @@ async fn main() {
             log("Transport: HTTP/2 (TCP / RFC 9113)", None);
         }
         {
-            let n = cfg0.api_keys.len();
+            let n = cfg0.auth_headers.len();
             if n > 1 {
                 log(
                     &format!("API keys: {} keys loaded, round-robin rotation enabled", n),
@@ -6949,7 +6942,6 @@ mod tests {
             max_body_bytes: 1024 * 1024,
             zstd_enabled: false,
             zstd_min_bytes: ZSTD_MIN_BYTES,
-            api_keys: vec!["sk-test".to_string()],
             auth_headers: vec![HeaderValue::from_static("Bearer sk-test")],
             preset_name: "test-preset".to_string(),
             models,
@@ -9920,7 +9912,6 @@ mod tests {
             state.clone(),
             state.slots[0].clone(),
             UpstreamPayload::new(BTreeMap::new()),
-            0,
             false,
             "one-attempt-missing-span".to_string(),
             Instant::now(),

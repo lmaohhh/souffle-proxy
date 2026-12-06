@@ -73,7 +73,7 @@ impl std::fmt::Display for UpstreamError {
 impl std::error::Error for UpstreamError {}
 
 impl UpstreamError {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_refused_or_rejected(&self) -> bool {
         matches!(
             self,
@@ -81,7 +81,7 @@ impl UpstreamError {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_cancelled(&self) -> bool {
         matches!(
             self,
@@ -89,7 +89,7 @@ impl UpstreamError {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_goaway_clean(&self) -> bool {
         matches!(
             self,
@@ -99,7 +99,7 @@ impl UpstreamError {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_enhance_your_calm(&self) -> bool {
         matches!(
             self,
@@ -112,7 +112,6 @@ impl UpstreamError {
     /// The failure is confined to one request stream; the shared connection is
     /// still usable. Closing the connection for these aborts every other
     /// response multiplexed on it (on H3 that is every concurrent request).
-    #[allow(dead_code)]
     pub fn is_stream_scoped(&self) -> bool {
         matches!(
             self,
@@ -124,7 +123,6 @@ impl UpstreamError {
     /// never left the socket), so a retry must dial a fresh connection.
     /// Everything else — notably `HeaderTooBig` — would fail identically on a
     /// new connection and must be surfaced instead of retried.
-    #[allow(dead_code)]
     pub fn is_connection_closing(&self) -> bool {
         match self {
             Self::Connect(_) | Self::Timeout => true,
@@ -1219,14 +1217,6 @@ impl H3Client {
         self.targets[next].base_url.clone()
     }
 
-    pub async fn invalidate_connection(&self) {
-        let mut lock = self.active_conn.lock().await;
-        if let Some(conn) = lock.take() {
-            conn.quinn_conn.close(0u32.into(), b"invalidated");
-            conn.driver_abort.abort();
-        }
-    }
-
     pub async fn invalidate_if_same(&self, failed_id: u64) {
         let mut lock = self.active_conn.lock().await;
         if lock.as_ref().is_some_and(|c| c.id == failed_id) {
@@ -1544,14 +1534,6 @@ impl UpstreamClient {
         }
     }
 
-    #[allow(dead_code)]
-    pub async fn invalidate_connection(&self) {
-        match self {
-            Self::H2(c) => c.invalidate_connection().await,
-            Self::H3(c) => c.invalidate_connection().await,
-        }
-    }
-
     /// Handle cancellation of the outer response-header wait. Dropping that future
     /// already drops an H3 attempt and its stream; closing the pooled QUIC connection
     /// would also kill healthy siblings and could evict a replacement connection.
@@ -1599,7 +1581,7 @@ impl UpstreamClient {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_h3(&self) -> bool {
         matches!(self, Self::H3(_))
     }

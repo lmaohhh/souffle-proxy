@@ -20,7 +20,6 @@ import shutil
 import socket
 import ssl
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
@@ -34,7 +33,7 @@ import h2.events
 try:
     from aioquic.asyncio import QuicConnectionProtocol, serve
     from aioquic.h3.connection import H3Connection, H3_ALPN
-    from aioquic.h3.events import HeadersReceived, DataReceived, H3Event
+    from aioquic.h3.events import HeadersReceived, DataReceived
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.events import QuicEvent, ConnectionTerminated, StreamDataReceived
     HAS_AIOQUIC = True
