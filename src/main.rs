@@ -5932,10 +5932,17 @@ async fn main() {
                 );
             }
         }
+        let routing_note = match (slot_configs[0].api_mode, slot_configs[1].api_mode) {
+            (responses::ApiMode::Responses, responses::ApiMode::Responses) =>
+                "Responses requires exact slot model ids; missing/unknown ids are rejected.",
+            (responses::ApiMode::ChatCompletions, responses::ApiMode::ChatCompletions) =>
+                "Unknown ids fall back to slot 1.",
+            _ => "Requests route by API mode; native modes require one eligible preset.",
+        };
         log(
             &format!(
-                "Dual-slot mode: 2 presets loaded (deepseek-souffle→{}, deepseek-sol→{}). Unknown ids fall back to slot 1.",
-                slot_configs[0].preset_name, slot_configs[1].preset_name
+                "Dual-slot mode: 2 presets loaded (deepseek-souffle→{}, deepseek-sol→{}). {}",
+                slot_configs[0].preset_name, slot_configs[1].preset_name, routing_note
             ),
             None,
         );

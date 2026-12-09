@@ -272,20 +272,220 @@ async fn native_endpoint_selects_responses_slot_when_it_is_first() {
     assert_eq!(chat_calls.lock().unwrap().len(), 1);
 }
 
+fn dual_responses_state(first_base: &str, second_base: &str) -> Arc<AppState> {
+    let mut first = native_state(first_base);
+    let mut second = native_state(second_base);
+    for (state, model) in [
+        (&mut first, "fixture-model-one"),
+        (&mut second, "fixture-model-two"),
+    ] {
+        let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
+        let config = Arc::get_mut(&mut slot.config).unwrap();
+        config.models = vec![model.into()];
+        config.models_raw = models_to_raw(&config.models).unwrap();
+    }
+    Arc::get_mut(&mut first)
+        .unwrap()
+        .slots
+        .push(second.slots[0].clone());
+    first
+}
+
 #[tokio::test]
-async fn native_mounted_multiple_responses_presets_are_ambiguous() {
-    let mut state = native_state("http://127.0.0.1:1/v1");
-    let second = native_state("http://127.0.0.1:2/v1");
-    Arc::get_mut(&mut state).unwrap().slots.push(second.slots[0].clone());
-    let response = build_router(state.clone())
-        .oneshot(request("/v1/responses", r#"{"model":"deepseek-sol","input":"fixture"}"#))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-    let error: Value = serde_json::from_slice(&body).unwrap();
-    assert!(error["error"]["message"].as_str().unwrap().contains("ambiguous"));
-    assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 1);
+async fn native_mounted_dual_responses_route_exact_slot_ids() {
+    for prefix in ["/v1/responses", "/responses"] {
+        for (suffix, json_wire) in [
+            ("", r#"{"status":"completed","output":[]}"#),
+            (
+                "/compact",
+                r#"{"object":"response.compaction","output":[]}"#,
+            ),
+            (
+                "/input_tokens",
+                r#"{"object":"response.input_tokens","input_tokens":7}"#,
+            ),
+        ] {
+            for stream in [false, true] {
+                if stream && !suffix.is_empty() {
+                    continue;
+                }
+                let wire = if stream { completed() } else { json_wire };
+                let reply = Reply {
+                    status: 200,
+                    headers: vec![(
+                        "content-type",
+                        if stream {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )],
+                    chunks: vec![Bytes::from_static(wire.as_bytes())],
+                };
+                let (first_addr, first_calls) = server(reply.clone()).await;
+                let (second_addr, second_calls) = server(reply).await;
+                let state = dual_responses_state(
+                    &format!("http://{first_addr}/first/v1"),
+                    &format!("http://{second_addr}/second/v1"),
+                );
+                let router = build_router(state.clone());
+                for (alias, selected, other, expected_model, upstream_prefix) in [
+                    (
+                        "deepseek-souffle",
+                        &first_calls,
+                        &second_calls,
+                        "fixture-model-one",
+                        "first",
+                    ),
+                    (
+                        "deepseek-sol",
+                        &second_calls,
+                        &first_calls,
+                        "fixture-model-two",
+                        "second",
+                    ),
+                ] {
+                    let other_count = other.lock().unwrap().len();
+                    let body =
+                        json!({"model": alias, "input": "synthetic fixture", "stream": stream});
+                    let response = router
+                        .clone()
+                        .oneshot(request(
+                            &format!("{prefix}{suffix}?fixture=dual"),
+                            &body.to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "{alias} {prefix}{suffix} stream={stream}"
+                    );
+                    assert_eq!(
+                        axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap(),
+                        wire
+                    );
+                    assert_eq!(
+                        other.lock().unwrap().len(),
+                        other_count,
+                        "wrong upstream contacted"
+                    );
+                    let calls = selected.lock().unwrap();
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(
+                        calls[0].path,
+                        format!("/{upstream_prefix}/v1/responses{suffix}?fixture=dual")
+                    );
+                    let payload: Value = serde_json::from_slice(&calls[0].body).unwrap();
+                    assert_eq!(payload["model"], expected_model);
+                    assert_eq!(payload["input"], "synthetic fixture");
+                    if suffix.is_empty() {
+                        assert_eq!(payload["store"], false);
+                    } else {
+                        assert!(payload.get("store").is_none());
+                        assert!(payload.get("reasoning").is_none());
+                    }
+                }
+                assert_eq!(state.stats.success_count.load(Ordering::Relaxed), 2);
+                assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 0);
+                assert_eq!(state.semaphore.available_permits(), 20);
+                assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_mounted_dual_responses_reject_ambiguous_model_ids_locally() {
+    let reply = Reply {
+        status: 200,
+        headers: vec![("content-type", "application/json")],
+        chunks: vec![Bytes::from_static(br#"{"status":"completed","output":[]}"#)],
+    };
+    let (first_addr, first_calls) = server(reply.clone()).await;
+    let (second_addr, second_calls) = server(reply).await;
+    let state = dual_responses_state(
+        &format!("http://{first_addr}/v1"),
+        &format!("http://{second_addr}/v1"),
+    );
+    let router = build_router(state.clone());
+    let mut rejected = 0;
+    for prefix in ["/v1/responses", "/responses"] {
+        for suffix in ["", "/compact", "/input_tokens"] {
+            for model in [
+                None,
+                Some(Value::Null),
+                Some(json!("")),
+                Some(json!("unknown")),
+                Some(json!("Deepseek-sol")),
+                Some(json!("fixture-model-one")),
+                Some(json!(17)),
+                Some(json!([])),
+                Some(json!({})),
+            ] {
+                let mut body = json!({"input": "synthetic fixture"});
+                if let Some(model) = model {
+                    body["model"] = model;
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request(&format!("{prefix}{suffix}"), &body.to_string()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("ambiguous"), "{message}");
+                assert!(message.contains("deepseek-souffle"), "{message}");
+                assert!(message.contains("deepseek-sol"), "{message}");
+                rejected += 1;
+            }
+        }
+    }
+    assert!(first_calls.lock().unwrap().is_empty());
+    assert!(second_calls.lock().unwrap().is_empty());
+    assert_eq!(state.stats.error_count.load(Ordering::Relaxed), rejected);
+    assert_eq!(state.semaphore.available_permits(), 20);
+    assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn native_mounted_multiple_messages_presets_remain_ambiguous() {
+    let reply = Reply {
+        status: 200,
+        headers: vec![("content-type", "application/json")],
+        chunks: vec![Bytes::from_static(br#"{"type":"message","content":[]}"#)],
+    };
+    let (first_addr, first_calls) = server(reply.clone()).await;
+    let (second_addr, second_calls) = server(reply).await;
+    let mut state = dual_responses_state(
+        &format!("http://{first_addr}/v1"),
+        &format!("http://{second_addr}/v1"),
+    );
+    for slot in &mut Arc::get_mut(&mut state).unwrap().slots {
+        let config = &mut Arc::get_mut(slot).unwrap().config;
+        Arc::get_mut(config).unwrap().api_mode = ApiMode::Messages;
+    }
+    let router = build_router(state.clone());
+    for path in ["/v1/messages", "/messages"] {
+        for model in ["deepseek-souffle", "deepseek-sol"] {
+            let body = json!({"model": model, "max_tokens": 8, "messages": []});
+            let response = router.clone().oneshot(request(path, &body.to_string())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"]["message"],
+                "Native messages endpoint is ambiguous: configure only one messages preset");
+        }
+    }
+    assert!(first_calls.lock().unwrap().is_empty());
+    assert!(second_calls.lock().unwrap().is_empty());
+    assert_eq!(state.stats.error_count.load(Ordering::Relaxed), 4);
     assert_eq!(state.semaphore.available_permits(), 20);
     assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
 }

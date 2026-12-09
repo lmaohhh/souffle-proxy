@@ -118,7 +118,9 @@ Repeat `--preset` to load two presets; two is the maximum:
 
 Add a preset named `second` before using that command. With two Chat Completions presets, `deepseek-souffle` selects the first and `deepseek-sol` the second; other IDs fall back to the first. These are local routing IDs, not upstream model names.
 
-With mixed API modes, chat selects a chat-capable slot. Each native endpoint selects the sole preset of its own mode, regardless of the caller's model field. Two presets of the same native mode make that endpoint ambiguous and are rejected rather than guessed.
+With two Responses presets, the exact client model ID selects the slot: `deepseek-souffle` selects the first and `deepseek-sol` the second. Missing, empty, invalid, or unknown IDs return a local HTTP 400 instead of guessing. This applies to create, compact, and input-token requests, including unversioned endpoint aliases. The selected preset still forces its own upstream model.
+
+With mixed API modes, chat selects a chat-capable slot. A native endpoint with only one eligible preset selects it regardless of the caller's model field. Two Messages presets remain ambiguous and are rejected.
 
 ## Behavior worth knowing
 
@@ -146,7 +148,7 @@ The [use-case matrix](CONFIGURATION.md#which-configuration-should-i-use) covers 
 |---|---|
 | Missing config or wrong preset | Files must be beside the executable you actually launched; verify startup output. |
 | Missing secret or upstream 401 | Check `key_env`, the adjacent `.env`, and any older process environment value shadowing it. |
-| Protocol mismatch or ambiguous native endpoint | Match `api_mode` to the endpoint; load only one preset of each native mode. |
+| Protocol mismatch or ambiguous native endpoint | Match `api_mode` to the endpoint. With two Responses presets, send an exact slot model ID; Messages requires a sole eligible preset. |
 | Requests fail after enabling an option | Disable that option and verify upstream support; inspect verbose console diagnostics. |
 | Startup rejects legacy `brotli` | Follow the [Zstandard migration steps](CONFIGURATION.md#upgrading-from-brotli). There is no legacy field alias. |
 

@@ -44,7 +44,7 @@ All listed endpoints have unversioned aliases. No API-family conversion or WebSo
 
 Responses create merges preset `reasoning` fields with the client's object, forces `summary: "detailed"`, merges `include`, adds `reasoning.encrypted_content`, and forces `store: false`. Auxiliary operations skip generation-only injection. Non-null `previous_response_id`/`conversation`, item references, background execution, and stored-response operations are unsupported.
 
-Native endpoints select the sole preset of their own mode; multiple same-mode native presets are ambiguous. For two chat presets, `deepseek-sol` selects slot 2 and other model IDs select slot 1. A mixed-mode deployment routes chat only to an eligible chat slot. The selected preset always supplies the actual upstream model.
+With two Responses presets, exact client IDs `deepseek-souffle` and `deepseek-sol` select slots 1 and 2 respectively; missing, empty, non-string, or unknown IDs are rejected locally with HTTP 400 before either upstream is contacted. The rule covers create, compact, input-token, and unversioned routes. A sole native preset is still selected by API mode regardless of the caller model; multiple Messages presets remain ambiguous. For two chat presets, `deepseek-sol` selects slot 2 and other model IDs select slot 1. A mixed-mode deployment routes chat only to an eligible chat slot. The selected preset always supplies the actual upstream model.
 
 ## Preset fields
 

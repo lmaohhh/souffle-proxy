@@ -472,6 +472,25 @@ pub(crate) async fn raw_path(
             .map(|(index, _)| index);
         match (candidates.next(), candidates.next()) {
             (Some(index), None) => index,
+            (Some(first), Some(second)) if wanted == ApiMode::Responses => {
+                // Multiple Responses presets need an explicit virtual slot ID;
+                // never inherit chat's unknown-model fallback on this native path.
+                let selected = match model.as_str() {
+                    "deepseek-souffle" => Some(0),
+                    "deepseek-sol" => Some(1),
+                    _ => None,
+                };
+                match selected.filter(|index| *index == first || *index == second) {
+                    Some(index) => index,
+                    None => {
+                        return local_error(
+                            &state,
+                            StatusCode::BAD_REQUEST,
+                            "Native responses endpoint is ambiguous: with two responses presets, set model to 'deepseek-souffle' (slot 1) or 'deepseek-sol' (slot 2)",
+                        );
+                    }
+                }
+            }
             (Some(_), Some(_)) => {
                 return local_error(
                     &state,
