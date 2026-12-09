@@ -12,10 +12,10 @@ Start from the [minimal preset](README.md#2-put-configuration-beside-the-executa
 |---|---|---|
 | Ordinary OpenAI-style chat | Default `api_mode`; one model/key/base; `inject: {}` | Best starting point. Establish a working request before adding knobs. |
 | Force provider-specific reasoning settings | Put the provider's supported fields in `inject` | You want preset values to override the client. Unsupported fields do not become supported by passing through a proxy. |
-| A Responses client with client-owned history | `api_mode: "responses"` | Your upstream speaks native Responses. Keep exactly one model/key/base and replay complete returned history. |
+| A Responses client with client-owned history | `api_mode: "responses"` | Your upstream speaks native Responses. Keep one model/base and replay complete returned history; keys may rotate. |
 | A Messages client | `api_mode: "messages"` | Your upstream speaks native Messages and accepts the proxy's preset bearer authentication. Supply `max_tokens` via the client or `inject`. |
 | Two independently selected chat presets | Launch with two `--preset` flags | Client model IDs select local slots. This is different from rotating upstream models inside one preset. |
-| Upstream model/key rotation | Arrays in `model` and/or `key_env` | Chat only. Use genuinely interchangeable upstream models; resolve every configured key at startup. |
+| Upstream model/key rotation | Arrays in `model` and/or `key_env` | Model rotation is Chat only; key rotation supports Chat and Responses. Resolve every configured key at startup. |
 | HTTP/3 upstream transport | `http3: true` | The HTTPS origin supports H3 and UDP is usable. Leave off for HTTP/2 or when troubleshooting QUIC connectivity. |
 | Smaller request uploads | `zstd: true` | The origin accepts `Content-Encoding: zstd`; especially worth evaluating on upload-constrained paths. No universal latency or memory saving is promised. |
 | Reasoning in the normal text channel | `souffle_pout: true` | A chat client cannot display `reasoning_content`. Leave off if it already handles reasoning separately. |
@@ -32,7 +32,7 @@ Start from the [minimal preset](README.md#2-put-configuration-beside-the-executa
 | `api_mode` | `"chat_completions"` (default) | `"responses"` | `"messages"` |
 | Main POST endpoint | `/v1/chat/completions` | `/v1/responses` | `/v1/messages` |
 | JSON and SSE | Yes | Yes for create | Yes |
-| Multiple models, keys, or bases in a preset | Supported | Rejected | Rejected |
+| Multiple models, keys, or bases in a preset | Supported | Multiple keys only; one model/base | Rejected |
 | Preset model forced | Yes | Yes | Yes |
 | Body injection | Whole top-level values; protect `messages`, `stream`, `model` | Create only; protect `input`, `model`, `stream`, `store`; special reasoning/include merges | Whole top-level values; protect `messages`, `stream`, `model` |
 | Message prepend/append, folding, repetition guard | Available | Bypassed | Bypassed |
@@ -56,7 +56,7 @@ The root config contains `presets`, an object keyed by preset name, and optional
 | `model` | Required nonempty string or array | Actual upstream model ID(s), not local slot IDs. Multiple entries rotate in chat; retries can advance to an alternative model. |
 | `models` | Alternate spelling of `model` | Takes precedence if both are present. Prefer one spelling. |
 | `alias`, `aliases`, `model_alias`, `model_aliases` | String or array; absent | Compatibility inputs that append upstream model candidates—not client-side display names. Only the first present alias field is consulted; avoid mixing them. |
-| `key_env` | String or array; `"SOUFFLE_API_KEY"` | Environment variable name(s), never key values. Multiple keys rotate in chat; all must resolve at startup. |
+| `key_env` | String or array; `"SOUFFLE_API_KEY"` | Environment variable name(s), never key values. Multiple keys rotate per upstream attempt in Chat and Responses, including retries; all must resolve at startup. |
 | `upstream_bases` | Nonempty URL array; a string is also accepted | Provider API base(s), e.g. `https://api.example.com/v1`. Chat failover handles connection failures; a reachable host's HTTP error is not an instruction to rotate bases. |
 | `inject` | Object; `{}` | Force top-level body values. Nested objects are replaced whole in Chat/Messages; Responses has special rules above. |
 | `prepend_messages` | Array; `[]` | Chat messages inserted before the client's conversation. |
@@ -103,7 +103,7 @@ A nonempty process environment secret takes precedence over `.env`. If a freshly
 | `extra_headers` plus `session_filter` | Final filtering wins over header overrides. A stripped identity cannot be restored through `extra_headers`. |
 | Native mode plus chat-only guards | Folding, repetition detection, prepend/append are bypassed, not protocol-converted. Startup labels the bypass. |
 | HTTP/3 plus Zstandard | Independent opt-ins: require both transport support and acceptance of compressed request bodies. Neither is a universal speed switch. |
-| Model/key rotation plus native continuation | Rejected at startup: use one model/key/base for each native preset. |
+| Model/key rotation plus native continuation | Responses permits key rotation, not model/base rotation. Use keys compatible with the same encrypted history; there is no conversation-to-key pinning. Messages still requires one model/key/base. |
 | Compression retention versus process memory | There is no fixed RSS/Working Set promise. Payload size, codec work, concurrency, and buffering still matter. |
 
 ### Session filtering modes
@@ -136,7 +136,7 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 | Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
 | Chat HTTP 400 from a flaky relay | `cargo build --release --features retry-400` is an explicit compile-time opt-in. Default builds do not retry 400; genuinely bad requests will not improve by repetition. |
 | Native HTTP 400 | Always terminal, including with `retry-400`. Native errors retain upstream status/body/relevant headers rather than Chat's edge-error translation. |
-| Responses SSE `response.failed` before output | Can retry before the first generated delta while holding the bounded initial prefix (32 KiB guard); retries keep the same model/key/body/session reservation. |
+| Responses SSE `response.failed` before output | Can retry before the first generated delta while holding the bounded initial prefix (32 KiB guard); retries keep the same model/body/session reservation; configured keys advance round-robin on each attempt. |
 | Ambiguous native transport failure, timeout, or failure after forwarding | No automatic replay. The client decides whether another generation is appropriate. |
 | Chat stream fails after output | The transfer breaks rather than silently succeeding; the client owns recovery. Selected pre-output resets have a separate capped eight-reconnect budget. |
 

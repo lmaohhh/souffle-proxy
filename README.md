@@ -106,7 +106,7 @@ Responses also forwards `/v1/responses/compact` and `/v1/responses/input_tokens`
 
 **Responses is stateless.** The client must replay complete history, including returned encrypted reasoning and tool-call items. Create requests force `store: false`, request detailed reasoning summaries, and include encrypted reasoning. Stored-ID continuation (`previous_response_id`, `conversation`, `item_reference`), background execution, and stored-response operations are not supported. Compact/token-count requests do not inherit create-only injection.
 
-Both native modes require exactly **one model, one key, and one upstream base per preset**. Messages requires `max_tokens` from either the client or `inject`. Chat-only folding, repetition detection, and message splicing are bypassed on native paths. See the [protocol matrix](CONFIGURATION.md#protocol-matrix) for the differences.
+Responses requires **one model and one upstream base per preset**; `key_env` accepts a string or an array of key-variable names and rotates keys on every upstream attempt, including retries, just like Chat Completions. Use keys that can replay the same encrypted history; the proxy does not pin a conversation to a key. Messages still requires one model, one key, and one base. Messages requires `max_tokens` from either the client or `inject`. Chat-only folding, repetition detection, and message splicing are bypassed on native paths. See the [protocol matrix](CONFIGURATION.md#protocol-matrix) for the differences.
 
 ### Two presets, one listener
 

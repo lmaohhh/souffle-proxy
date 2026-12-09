@@ -373,9 +373,9 @@ impl Preset {
         let append_raw = messages_to_raw_fragment(&append_messages)?;
 
         if api_mode == responses::ApiMode::Responses
-            && (models.len() != 1 || key_envs.len() != 1 || upstream_bases.len() != 1)
+            && (models.len() != 1 || upstream_bases.len() != 1)
         {
-            return Err(format!("preset '{name}' api_mode responses requires exactly one model, key_env and upstream base to preserve encrypted-reasoning affinity"));
+            return Err(format!("preset '{name}' api_mode responses requires exactly one model and upstream base; key_env may contain multiple keys for round-robin rotation"));
         }
 
         if api_mode == responses::ApiMode::Messages

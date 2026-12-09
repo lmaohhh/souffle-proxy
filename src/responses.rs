@@ -1706,15 +1706,28 @@ mod tests {
     }
 
     #[test]
-    fn responses_preset_requires_explicit_stable_affinity() {
+    fn responses_preset_allows_key_round_robin_but_keeps_model_and_base_fixed() {
         let base = json!({"model":"gpt-fixture","key_env":"FIXTURE_KEY","upstream_bases":["https://example.test/v1"],"api_mode":"responses"});
         assert_eq!(
             Preset::from_value("native", &base).unwrap().api_mode,
             ApiMode::Responses
         );
+        let mut rotating = base.clone();
+        rotating["key_env"] = json!(["KEY_ONE", "KEY_TWO", "KEY_THREE"]);
+        let preset = Preset::from_value("native", &rotating)
+            .expect("Responses presets must accept multiple API keys");
+        assert_eq!(preset.key_envs, ["KEY_ONE", "KEY_TWO", "KEY_THREE"]);
+        rotating["api_mode"] = json!("messages");
+        assert!(Preset::from_value("messages", &rotating)
+            .unwrap_err()
+            .contains("exactly one"));
+        rotating["api_mode"] = json!("responses");
+        rotating["key_env"] = json!([]);
+        assert!(Preset::from_value("native", &rotating)
+            .unwrap_err()
+            .contains("key_env"));
         for (field, value) in [
             ("model", json!(["gpt-one", "gpt-two"])),
-            ("key_env", json!(["KEY_ONE", "KEY_TWO"])),
             (
                 "upstream_bases",
                 json!(["https://one.test/v1", "https://two.test/v1"]),
