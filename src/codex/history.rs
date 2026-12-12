@@ -1153,6 +1153,151 @@ fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String
 mod tests {
     use super::*;
     #[test]
+    fn optimization_h1_hashes_immutable_items_once_through_corrupt_retry() {
+        let source: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"developer","content":"native"},{"role":"user","content":"current"}]}"#).unwrap();
+        let mut planner = History::new();
+        FINGERPRINT_WORK.with(|work| work.set(0));
+        let mut cold = source.clone();
+        assert_eq!(planner.transform(&mut cold, "s", 1), Ok(true));
+        assert_eq!(FINGERPRINT_WORK.with(|work| work.get()), 4,
+            "cache insertion computes each source once, not eager lookup plus insertion");
+        planner.entries[0].window_hash = "corrupt".into();
+        FINGERPRINT_WORK.with(|work| work.set(0));
+        let mut retry = source.clone();
+        assert_eq!(planner.transform(&mut retry, "s", 2), Ok(true));
+        assert_eq!(retry["input"].get(), cold["input"].get());
+        assert_eq!(FINGERPRINT_WORK.with(|work| work.get()), 4,
+            "corrupt-entry eviction and insertion reuse original immutable proofs");
+        let mut mismatch = source;
+        mismatch.insert("input".into(), RawValue::from_string(r#"[{"role":"developer","content":"different"},{"role":"developer","content":"b"},{"role":"developer","content":"c"},{"role":"developer","content":"current"}]"#.into()).unwrap());
+        FINGERPRINT_WORK.with(|work| work.set(0));
+        assert_eq!(planner.transform(&mut mismatch, "s", 3), Ok(false));
+        assert_eq!(FINGERPRINT_WORK.with(|work| work.get()), 1,
+            "first mismatching prefix excludes entry without hashing suffix");
+    }
+
+    #[test]
+    fn optimization_h2_chain_keeps_latest_exact_render_and_refolds_fresh() {
+        // All-native chain makes each successive rebound proof differ. Stored
+        // native semantic spelling differs from current exact source on purpose.
+        let mut items: Vec<Item> = (0..4).map(|n| Item::new(RawValue::from_string(
+            format!("{{\"role\":\"user\",\"content\":\"u{n}\",\"n\":9007199254740993,\"dup\":0,\"dup\":2}}")
+        ).unwrap()).unwrap()).collect();
+        let mut planner = History::new();
+        while items.len() > 2 {
+            let window = items[1..].to_vec();
+            planner.entries.push(CacheEntry {
+                scope: "s".into(), source: items.iter().map(Item::fingerprint).collect(),
+                window: window.iter().map(|item| item.raw.clone()).collect(),
+                native_indices: (1..items.len()).map(Some).collect(),
+                window_hash: window_hash(&window),
+                raw_hash: digest(render_items(&window).unwrap().get().as_bytes()),
+                created: 1, charged: 0,
+            });
+            items = window;
+        }
+        let source = (0..4).map(|n| format!("{{ \"content\":\"u{n}\", \"role\":\"user\",\"n\":9007199254740992,\"dup\":1,\"dup\":2 }}")).collect::<Vec<_>>();
+        let mut body = RawMap::new();
+        body.insert("input".into(), RawValue::from_string(format!("[{}]",source.join(","))).unwrap());
+        RENDER_WORK.with(|work| work.set(0));
+        assert_eq!(planner.transform(&mut body,"s",2),Ok(true));
+        assert_eq!(body["input"].get(),format!("[{},{}]",source[2],source[3]));
+        assert_eq!(RENDER_WORK.with(|work| work.get()),4);
+
+        let mut seed: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"current"}]}"#).unwrap();
+        let mut planner = History::new();
+        planner.transform(&mut seed,"s",1).unwrap();
+        let mut next: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"current"},{"role":"assistant","content":"fresh a"},{"role":"assistant","content":"fresh b"},{"role":"user","content":"next"}]}"#).unwrap();
+        assert_eq!(planner.transform(&mut next,"s",2),Ok(true));
+        assert!(next["input"].get().contains("fresh a"));
+        assert!(!next["input"].get().contains(r#""role":"assistant""#),"fresh fold cannot reuse earlier rebound bytes");
+        assert_eq!(planner.entries.len(),2);
+    }
+
+    #[test]
+    fn optimization_h4_nested_escaped_controls_preserve_error_order() {
+        for (item, expected) in [
+            (r#"{"role":"developer","r\u006fle":"assistant"}"#, "duplicate history control 'role'"),
+            (r#"{"content":[{"type":"image","source":{"type":"base64","data":"a","d\u0061ta":"b"}}],"role":"user","role":"assistant"}"#, "duplicate history control 'data'"),
+            (r#"{"tool_calls":[{"id":"a","i\u0064":"b"}]}"#, "duplicate history control 'id'"),
+            (r#"{"content":[{"type":"image_url","image_url":{"url":"a","url":"b"}}]}"#, "duplicate history control 'url'"),
+            (r#"{"content":[{"type":"text","text":"a","t\u0065xt":"b"}]}"#, "duplicate history control 'text'"),
+        ] {
+            let mut body: RawMap = serde_json::from_str(&format!("{{\"input\":[{item}]}}")).unwrap();
+            let before = body["input"].get().to_owned();
+            let mut planner = History::new();
+            assert_eq!(planner.transform(&mut body,"s",1),Err(expected.into()));
+            assert_eq!(body["input"].get(),before);
+            assert!(planner.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn optimization_h5_shared_matches_wrappers_admission_errors_and_raw() {
+        use super::super::identity::AliasState;
+        let mut bodies: Vec<RawMap> = [
+            r#"{}"#, r#"{"input":null,"conversation":{}}"#, r#"{"input":37}"#,
+            r#"{"input":[]}"#, r#"{"input":[{"type":"item_reference","id":"x"}]}"#,
+            r#"{"input":[{"type":"compaction_trigger"},{"role":"user","content":"x"}]}"#,
+            r#"{"input":[{"role":"user","content":"x"}],"conversation":{}}"#,
+            r#"{"input":[{"role":"user","content":"x"}],"conversation":false,"previous_response_id":""}"#,
+            r#"{"input":[{"role":"user","content":"x","role":"assistant"}]}"#,
+            r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{ "role":"developer","content":"native","n":1e999,"x":1,"x":2,"\ud800":3},{"role":"user","content":"x"}]}"#,
+        ].into_iter().map(|source|serde_json::from_str(source).unwrap()).collect();
+        // Distinguish history's item admission from identity's aggregate parse;
+        // duplicate unknown members still count toward the aggregate node cap.
+        for input in [
+            format!("[{}]", std::iter::repeat_n("null",MAX_ITEMS+1).collect::<Vec<_>>().join(",")),
+            format!("[{{\"role\":\"developer\",{}}}]",std::iter::repeat_n("\"unknown\":null",262_145).collect::<Vec<_>>().join(",")),
+            format!("{}0{}", "[".repeat(130), "]".repeat(130)),
+        ] {
+            let mut body = RawMap::new(); body.insert("input".into(),RawValue::from_string(input).unwrap()); bodies.push(body);
+        }
+        for original in bodies {
+            for cancel in [false,true] {
+                let headers = http::HeaderMap::new();
+                let regular = AliasState::context(&original,&headers,"https://synthetic.invalid/v1");
+                let shared = AliasState::context_with_input(&original,&headers,"https://synthetic.invalid/v1");
+                match (regular, shared) {
+                    (Err(a),Err(b)) => assert_eq!(a,b),
+                    (Ok(a),Ok((b,input))) => {
+                        assert_eq!(a.as_ref().map(|ctx|ctx.scope()),b.as_ref().map(|ctx|ctx.scope()));
+                        let key = scope(&original,&headers,"https://synthetic.invalid/v1").unwrap();
+                        let mut regular = original.clone(); let mut shared = original.clone();
+                        let a = History::new().transform_guarded(&mut regular,&key,1,&AtomicBool::new(cancel));
+                        let b = History::new().transform_guarded_with_input(&mut shared,&key,1,&AtomicBool::new(cancel),input);
+                        assert_eq!(a,b); assert_eq!(serde_json::to_string(&regular).unwrap(),serde_json::to_string(&shared).unwrap());
+                    }
+                    _ => panic!("identity admission diverged"),
+                }
+            }
+        }
+        // Standalone history must NOT parse its input before stored gates; the
+        // identity wrapper MUST, even when conversation is truthy.
+        let mut body = RawMap::new();
+        body.insert("input".into(),RawValue::from_string(format!("[{}]",std::iter::repeat_n("null",MAX_ITEMS+1).collect::<Vec<_>>().join(","))).unwrap());
+        assert_eq!(History::new().transform(&mut body,"s",1),Err("history input exceeds item bound".into()));
+        body.insert("conversation".into(),RawValue::from_string("{}".into()).unwrap());
+        assert_eq!(History::new().transform(&mut body,"s",1),Ok(false));
+        let (context,input)=AliasState::context_with_input(&body,&http::HeaderMap::new(),"x").unwrap();
+        assert!(context.is_none());
+        let mut out=body.clone();
+        assert_eq!(History::new().transform_guarded_with_input(&mut out,"s",1,&AtomicBool::new(false),input),Ok(false));
+    }
+
+    #[test]
+    fn optimization_h5_rejects_changed_input_at_the_original_parse_boundary() {
+        let original:RawMap=serde_json::from_str(r#"{"input":[{"role":"user","content":"old"}]}"#).unwrap();
+        let (_,input)=super::super::identity::AliasState::context_with_input(&original,&http::HeaderMap::new(),"x").unwrap();
+        let mut changed:RawMap=serde_json::from_str(r#"{"input":[{"role":"user","content":"new"}]}"#).unwrap();
+        let before=changed["input"].get().to_owned();
+        let mut planner=History::new();
+        assert_eq!(planner.transform_guarded_with_input(&mut changed,"s",1,&AtomicBool::new(false),input),Err("history original input association changed".into()));
+        assert_eq!(changed["input"].get(),before); assert!(planner.entries.is_empty());
+    }
+
+
+    #[test]
     fn optimization_h5_original_view_constructed_once() {
         let original: RawMap = serde_json::from_str(r#"{"model":"authored","input":[{"role":"user","content":"first"},{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"current"}]}"#).unwrap();
         let headers = http::HeaderMap::new();
