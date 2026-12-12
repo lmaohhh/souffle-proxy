@@ -92,42 +92,59 @@ fn effective_headers(
     headers
 }
 
-async fn plan(
-    original: &RawMap,
-    headers: &HeaderMap,
-    target: &str,
-) -> Result<(RawMap, HeaderMap, Option<Context>), String> {
-    let permit = CPU
+// The helper keeps the clone's executor/worker placement observable in tests.
+fn clone_original(original: &RawMap) -> RawMap {
+    #[cfg(test)]
+    ORIGINAL_CLONES.with(|count| count.set(count.get() + 1));
+    original.clone()
+}
+
+#[cfg(test)]
+thread_local! { static ORIGINAL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+async fn in_worker<T: Send + 'static>(
+    cpu: Arc<Semaphore>,
+    work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = cpu
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| "Codex transform workers unavailable")?;
-    let original = original.clone();
-    let headers = headers.clone();
-    let target = target.to_owned();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(cancelled.clone());
-    let (body, headers, context) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _permit = permit; // Cancellation of the await does not free a running worker.
         if cancelled.load(Ordering::Acquire) {
             return Err("Codex transform canceled".to_string());
         }
-        // Discover seed from the immutable effective request, before folding.
+        work(&cancelled)
+    })
+    .await
+    .map_err(|_| "Codex transform worker failed")?
+}
+
+async fn plan(
+    original: Arc<RawMap>,
+    headers: HeaderMap,
+    target: String,
+) -> Result<(RawMap, HeaderMap, Option<Context>), String> {
+    in_worker(CPU.clone(), move |cancelled| {
+        // Discovery reads the immutable request. Only the admitted worker may
+        // clone the mutable attempt, after its first cancellation check.
         let context = AliasState::context(&original, &headers, &target)?;
         let scope = history::scope(&original, &headers, &target)?;
-        let mut body = original;
+        let mut body = clone_original(&original);
         HISTORY
             .lock()
             .map_err(|_| "Codex history state unavailable")?
-            .transform_guarded(&mut body, &scope, super::now_ms(), &cancelled)?;
+            .transform_guarded(&mut body, &scope, super::now_ms(), cancelled)?;
         if cancelled.load(Ordering::Acquire) {
             return Err("Codex transform canceled".to_string());
         }
         Ok((body, headers, context))
     })
     .await
-    .map_err(|_| "Codex transform worker failed")??;
-    Ok((body, headers, context))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +159,7 @@ pub(crate) async fn dispatch(
     active_guard: ActiveRequestGuard,
     options: responses::RequestOptions,
 ) -> Response {
-    let original = payload.map;
+    let original = Arc::new(payload.map);
     let mut allowance = Allowance::new(preset.config.max_retry);
     let mut rotations = 0usize;
     let mut force: Option<Context> = None;
@@ -216,7 +233,7 @@ pub(crate) async fn dispatch(
                 preset.config.auth_headers[key].clone(),
                 stream,
             );
-            let planned = match plan(&original, &headers, &connected).await {
+            let planned = match plan(original.clone(), headers, connected.clone()).await {
                 Ok(result) => result,
                 Err(_) => {
                     return local_error(
@@ -469,4 +486,110 @@ pub(crate) async fn dispatch(
             }
         }
     }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original() -> RawMap {
+        serde_json::from_str(
+            r#"{"model":"authored","input":[{"role":"user","content":"latest"}],"opaque":{"huge":900719925474099312345,"duplicate":1,"duplicate":2,"surrogate":"\ud800"}}"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_clone_runs_in_worker_and_original_raw_stays_exact() {
+        let original = Arc::new(original());
+        let before = serde_json::to_vec(&*original).unwrap();
+        let clones = ORIGINAL_CLONES.with(std::cell::Cell::get);
+        let (body, _, _) = plan(original.clone(), HeaderMap::new(), "https://authored.invalid".into()).await.unwrap();
+        assert_eq!(ORIGINAL_CLONES.with(std::cell::Cell::get), clones,
+            "deep request clone must not run on the async executor");
+        assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&body).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn detached_workers_keep_four_permits_and_observe_cancellation() {
+        let cpu = Arc::new(Semaphore::new(4));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        let mut release = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            release.push(tx);
+            let started = started.clone();
+            let completed = completed.clone();
+            let cpu = cpu.clone();
+            workers.push(tokio::spawn(in_worker(cpu, move |cancelled| {
+                started.send(()).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                assert!(cancelled.load(Ordering::Acquire));
+                completed.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })));
+        }
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv()).await.unwrap().unwrap();
+        }
+        assert_eq!(cpu.available_permits(), 0);
+        for worker in workers { worker.abort(); let _ = worker.await; }
+        let fifth_started = Arc::new(AtomicBool::new(false));
+        let flag = fifth_started.clone();
+        let fifth = tokio::spawn(in_worker(cpu.clone(), move |_| {
+            flag.store(true, Ordering::Release);
+            Ok(())
+        }));
+        for _ in 0..8 { tokio::task::yield_now().await; }
+        assert_eq!(cpu.available_permits(), 0, "aborted await must not release running workers");
+        assert!(!fifth_started.load(Ordering::Acquire));
+        for tx in release { tx.send(()).unwrap(); }
+        tokio::time::timeout(std::time::Duration::from_secs(5), fifth).await.unwrap().unwrap().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while completed.load(Ordering::Acquire) != 4 || cpu.available_permits() != 4 {
+            assert!(Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn queued_cancel_skips_work_and_deep_clone() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all().max_blocking_threads(1).build().unwrap();
+        let original = Arc::new(original());
+        let before = serde_json::to_vec(&*original).unwrap();
+        runtime.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            });
+            started.await.unwrap();
+            let cpu = Arc::new(Semaphore::new(1));
+            let did_work = Arc::new(AtomicBool::new(false));
+            let flag = did_work.clone();
+            let input = original.clone();
+            let mut planned = Box::pin(in_worker(cpu.clone(), move |_| {
+                flag.store(true, Ordering::Release);
+                Ok(clone_original(&input))
+            }));
+            assert!(futures_util::poll!(planned.as_mut()).is_pending());
+            assert_eq!(cpu.available_permits(), 0);
+            drop(planned);
+            assert_eq!(cpu.available_permits(), 0, "queued job still owns its permit");
+            tx.send(()).unwrap();
+            blocker.await.unwrap();
+            // A FIFO blocking sentinel runs after the canceled queued closure.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!did_work.load(Ordering::Acquire));
+            assert_eq!(cpu.available_permits(), 1);
+        });
+        assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+    }
+
 }
