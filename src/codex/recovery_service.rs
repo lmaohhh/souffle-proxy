@@ -75,7 +75,7 @@ fn restore_index(
                 if current.receipt.generation != summary.generation {
                     return Err("current receipt changed during index restoration".into());
                 }
-                let candidate = RecoveryCandidate::from_json(&current.checkpoint)
+                let candidate = RecoveryCandidate::from_owned_json(current.checkpoint)
                     .map_err(|_| "sealed checkpoint invalid")?;
                 Session::new(&candidate, now).map(|p| p.0)
             })
@@ -540,7 +540,7 @@ async fn prepare(
             }
         };
         let candidate = Arc::new(
-            RecoveryCandidate::from_json(&current.checkpoint)
+            RecoveryCandidate::from_owned_json(current.checkpoint)
                 .map_err(|_| "sealed current checkpoint invalid")?,
         );
         if recovery_state::work(&candidate)? != expected {
@@ -692,7 +692,7 @@ impl Facts for NativeFacts {
     fn current(&self, sealed: &RecoveryCandidate) -> Result<SourceSettings, String> {
         self.home.revalidate()?;
         let monitor = Monitor::new(&self.home.canonical).map_err(|e| e.0.to_owned())?;
-        let current = monitor.revalidate(sealed).map_err(|e| e.0.to_owned())?;
+        let current = monitor.revalidate_source(sealed).map_err(|e| e.0.to_owned())?;
         if current.status != Eligibility::Eligible {
             return Err("current source no longer eligible".into());
         }

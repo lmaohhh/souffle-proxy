@@ -574,7 +574,10 @@ impl RecoveryCandidate {
     /// Deserialization validates bindings, NOT authorization. Re-assess current
     /// source/policy immediately before each parent's sealed send boundary.
     pub(crate) fn from_json(value: &Value) -> Result<Self> {
-        let item: Self = serde_json::from_value(value.clone())
+        Self::from_owned_json(value.clone())
+    }
+    pub(crate) fn from_owned_json(value: Value) -> Result<Self> {
+        let item: Self = serde_json::from_value(value)
             .map_err(|_| ObserverError("candidate_invalid"))?;
         item.incident.validate()?;
         if item.version != 1
@@ -940,10 +943,10 @@ impl SourceDb {
         })
     }
 }
-struct SourceDecision {
-    status: Eligibility,
-    reason: Option<String>,
-    source: Option<SourceSettings>,
+pub(crate) struct SourceDecision {
+    pub(crate) status: Eligibility,
+    pub(crate) reason: Option<String>,
+    pub(crate) source: Option<SourceSettings>,
 }
 impl SourceDecision {
     fn no(status: Eligibility, reason: &str) -> Self {
@@ -1032,7 +1035,18 @@ impl Monitor {
     /// Retain the sealed snapshot unchanged while checking current policy,
     /// evidence and settings at a later capsule/RPC barrier. Never re-export
     /// merely to recheck; the caller owns immutable checkpoint publication.
+    pub(crate) fn revalidate_source(&self, sealed: &RecoveryCandidate) -> Result<SourceDecision> {
+        let current = self.revalidate_decision(sealed)?;
+        Ok(SourceDecision { status: current.status, reason: current.reason, source: current.source })
+    }
     pub(crate) fn revalidate(&self, sealed: &RecoveryCandidate) -> Result<RecoveryCandidate> {
+        let mut current = self.revalidate_decision(sealed)?;
+        if current.status == Eligibility::Eligible {
+            current.checkpoint = sealed.checkpoint.clone();
+        }
+        Ok(current)
+    }
+    fn revalidate_decision(&self, sealed: &RecoveryCandidate) -> Result<RecoveryCandidate> {
         let mut current = self.assess(&sealed.incident)?;
         let checkpoint = sealed
             .checkpoint
@@ -1050,7 +1064,6 @@ impl Monitor {
             current.reason = Some("plaintext_request_unavailable".into());
             return Ok(current);
         }
-        current.checkpoint = Some(checkpoint.clone());
         Ok(current)
     }
 

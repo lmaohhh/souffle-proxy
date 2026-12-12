@@ -133,6 +133,95 @@ fn poll_capacity_error_rolls_back_prior_rows_and_expiry_boundary() {
     assert_eq!(m.seen.len(), 2);
 }
 
+
+#[test]
+fn owned_candidate_parse_matches_borrowed_validation() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    item(&history, "source", "request", "userMessage", "Authored 中 😃 é", 1);
+    let (m, incident) = f.incident("source", "turn-1");
+    let sealed = m.export(&incident).unwrap();
+    let valid = sealed.to_json();
+    assert_eq!(RecoveryCandidate::from_json(&valid).unwrap(), sealed);
+    let mut cases = vec![valid.clone()];
+    for (path, value) in [
+        (vec!["version"], serde_json::json!(2)),
+        (vec!["eventKey"], serde_json::json!("wrong")),
+        (vec!["incident", "occurrences"], serde_json::json!(0)),
+        (vec!["checkpoint", "markdownSha256"], serde_json::json!("wrong")),
+        (vec!["checkpoint", "requestCount"], serde_json::json!(999)),
+        (vec!["checkpoint", "sourceThreadIds"], serde_json::json!(["other"])),
+        (vec!["unknown"], Value::Null),
+    ] {
+        let mut malformed = valid.clone();
+        let mut target = &mut malformed;
+        for key in &path[..path.len() - 1] { target = &mut target[*key]; }
+        target[*path.last().unwrap()] = value;
+        cases.push(malformed);
+    }
+    for value in cases {
+        let borrowed = RecoveryCandidate::from_json(&value);
+        let owned = RecoveryCandidate::from_owned_json(value);
+        assert_eq!(owned, borrowed, "owned parser must share exact binding/checkpoint errors");
+    }
+    let mut owned = valid;
+    let markdown = owned["checkpoint"]["markdown"].as_str().unwrap().as_ptr();
+    let parsed = RecoveryCandidate::from_owned_json(std::mem::take(&mut owned)).unwrap();
+    assert_eq!(parsed.checkpoint.unwrap().markdown.as_ptr(), markdown,
+        "owned JSON parser must move immutable checkpoint strings, not clone them");
+}
+
+#[test]
+fn source_projection_matches_full_revalidation_without_checkpoint_copy() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    item(&history, "source", "request", "userMessage", "Authored task 中 😃", 1);
+    let (mut m, incident) = f.incident("source", "turn-1");
+    let sealed = m.export(&incident).unwrap();
+    let compare = |m: &Monitor, candidate: &RecoveryCandidate| {
+        let full = m.revalidate(candidate);
+        let projection = m.revalidate_source(candidate);
+        match (full, projection) {
+            (Ok(full), Ok(source)) => {
+                assert_eq!(source.status, full.status);
+                assert_eq!(source.reason, full.reason);
+                assert_eq!(source.source, full.source);
+                assert_eq!(full.checkpoint.is_some(), full.status == Eligibility::Eligible);
+            }
+            (Err(full), Err(source)) => assert_eq!(source, full),
+            _ => panic!("full/projection authorization mismatch"),
+        }
+    };
+    compare(&m, &sealed);
+    let mut bad = sealed.clone();
+    bad.checkpoint.as_mut().unwrap().markdown.push('x');
+    compare(&m, &bad);
+    assert_eq!(m.revalidate_source(&bad).err().unwrap().0, "checkpoint_source_mismatch");
+    let mut empty = sealed.clone();
+    let checkpoint = empty.checkpoint.as_mut().unwrap();
+    checkpoint.sources[0].requests.clear();
+    checkpoint.request_count = 0;
+    compare(&m, &empty);
+    assert_eq!(m.revalidate_source(&empty).unwrap().status, Eligibility::NeedsReview);
+    state.execute("UPDATE threads SET model='changed-model'", []).unwrap();
+    compare(&m, &sealed);
+    assert_eq!(m.revalidate_source(&sealed).err().unwrap().0, "source_settings_changed");
+    state.execute("UPDATE threads SET model='authored-model'", []).unwrap();
+    f.thread(&state, "parent");
+    state.execute("INSERT INTO thread_spawn_edges VALUES('parent','source')", []).unwrap();
+    compare(&m, &sealed);
+    assert!(m.revalidate_source(&sealed).is_err(), "fresh ancestry changes must not be cached");
+    m.set_policy(ObserverPolicy { enabled: false, ..Default::default() }).unwrap();
+    compare(&m, &sealed);
+    assert_eq!(m.revalidate_source(&sealed).unwrap().status, Eligibility::Disabled);
+    compare(&m, &bad);
+    assert!(m.revalidate_source(&bad).is_err(), "even disabled projections validate sealed integrity");
+}
+
 #[test]
 fn source_eligibility_tracks_latest_goals_active_descendants_and_policy() {
     let f = Fixture::new();
