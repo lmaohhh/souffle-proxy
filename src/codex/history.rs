@@ -14,6 +14,13 @@ fn canceled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Per-test-thread work assertions, never runtime metrics or retained state.
+    static FINGERPRINT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RENDER_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const CALLS: &[&str] = &[
     "function_call",
     "custom_tool_call",
@@ -591,11 +598,13 @@ struct Item {
     raw: Box<RawValue>,
     value: Js,
     native_index: Option<usize>,
+    // Immutable value only; clones carry the request-local proof, never cache a tree.
+    fingerprint: std::cell::OnceCell<String>,
 }
 // Native admission rejects top-level transform controls before this module.
 // Preserve that rule for item/content controls too, without canonicalizing
 // unrelated duplicate members or touching feature-off parsing.
-fn object_pairs(raw: &RawValue) -> Result<Vec<(String, Box<RawValue>)>, String> {
+fn object_pairs(raw: &RawValue) -> Result<Vec<(String, &RawValue)>, String> {
     // Read keys through the UTF16 parser rather than serde String, which rejects
     // escaped lone surrogates even on native unknown keys we must preserve.
     let source = raw.get();
@@ -635,7 +644,7 @@ fn object_pairs(raw: &RawValue) -> Result<Vec<(String, Box<RawValue>)>, String> 
         }
         at += 1;
         let mut values =
-            serde_json::Deserializer::from_str(&source[at..]).into_iter::<Box<RawValue>>();
+            serde_json::Deserializer::from_str(&source[at..]).into_iter::<&RawValue>>();
         let value = values
             .next()
             .ok_or("missing history member")?
@@ -720,10 +729,10 @@ fn validate_controls(raw: &RawValue, kind: ControlObject) -> Result<(), String> 
 }
 fn validate_content_controls(raw: &RawValue, kind: ControlObject) -> Result<(), String> {
     if raw.get().trim_start().starts_with('[') {
-        let parts: Vec<Box<RawValue>> =
+        let parts: Vec<&RawValue> =
             serde_json::from_str(raw.get()).map_err(|_| "invalid history content")?;
         for part in parts {
-            validate_controls(&part, kind)?;
+            validate_controls(part, kind)?;
         }
     } else {
         validate_controls(raw, kind)?;
@@ -737,6 +746,7 @@ impl Item {
             value: Js::parse(raw.get())?,
             raw,
             native_index: None,
+            fingerprint: std::cell::OnceCell::new(),
         })
     }
     fn generated(value: Js) -> Result<Self, String> {
@@ -745,10 +755,18 @@ impl Item {
                 .map_err(|_| "archive serialization failed")?,
             value,
             native_index: None,
+            fingerprint: std::cell::OnceCell::new(),
+        })
+    }
+    fn fingerprint_ref(&self) -> &str {
+        self.fingerprint.get_or_init(|| {
+            #[cfg(test)]
+            FINGERPRINT_WORK.with(|work| work.set(work.get() + 1));
+            digest(self.value.stringify(true).as_bytes())
         })
     }
     fn fingerprint(&self) -> String {
-        digest(self.value.stringify(true).as_bytes())
+        self.fingerprint_ref().to_owned()
     }
 }
 fn flush(archive: &mut Vec<Js>, out: &mut Vec<Item>) -> Result<(), String> {
@@ -765,6 +783,8 @@ fn flush(archive: &mut Vec<Js>, out: &mut Vec<Item>) -> Result<(), String> {
     Ok(())
 }
 fn render_items(items: &[Item]) -> Result<Box<RawValue>, String> {
+    #[cfg(test)]
+    RENDER_WORK.with(|work| work.set(work.get() + 1));
     let size = items
         .iter()
         .try_fold(2usize, |size, item| {
@@ -915,6 +935,7 @@ impl History {
                 raw,
                 value,
                 native_index: None,
+                fingerprint: std::cell::OnceCell::new(),
             });
         }
         if items
@@ -926,16 +947,20 @@ impl History {
         canceled(cancel)?;
         self.entries.retain(|entry| entry.valid(now));
         let mut reused = false;
+        let mut rebound_raw = None;
         for _ in 0..64 {
             canceled(cancel)?;
-            let fingerprints: Vec<String> = items.iter().map(Item::fingerprint).collect();
             let Some(index) = self.entries.iter().position(|entry| {
                 entry.scope == scope
                     && entry.source.len() <= items.len()
-                    && entry.source.iter().zip(&fingerprints).all(|(a, b)| a == b)
+                    && entry.source.iter().zip(&items)
+                        .all(|(source, item)| source == item.fingerprint_ref())
             }) else {
                 break;
             };
+            // Release the prior buffer before validating a replacement. A bad
+            // cache entry leaves items unchanged but needs a new final proof.
+            rebound_raw = None;
             let entry = &self.entries[index];
             let cached = entry
                 .window
@@ -961,8 +986,9 @@ impl History {
             if window.len() > MAX_ITEMS {
                 return Err("cached history exceeds item bound".into());
             }
+            // Keep exactly this generation's whole-consumer proof/result.
             // Cached archives can expand bytes even while reducing item count.
-            render_items(&window)?;
+            rebound_raw = Some(render_items(&window)?);
             items = window;
             reused = true;
         }
@@ -974,7 +1000,15 @@ impl History {
             return Ok(false);
         }
         let window = fresh.as_deref().unwrap_or(&items);
-        let raw = render_items(window)?;
+        let raw = if fresh.is_none() {
+            match rebound_raw {
+                Some(raw) => raw,
+                None => render_items(window)?,
+            }
+        } else {
+            drop(rebound_raw);
+            render_items(window)?
+        };
         // Publication to body and insertion are after every fallible bound/check.
         // Invalid/oversize transformations leave the caller's body unchanged.
         let pending = if fresh.is_some() && window.len() < items.len() {
@@ -1090,6 +1124,52 @@ fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optimization_h2_reuses_only_last_validated_rebound_render() {
+        let source: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{ "role":"developer", "content":"native", "n":9007199254740993,"x":1,"x":2},{"role":"user","content":"current"}]}"#).unwrap();
+        let mut planner = History::new();
+        let mut cold = source.clone();
+        assert_eq!(planner.transform(&mut cold, "s", 1), Ok(true));
+        let expected = cold["input"].get().to_owned();
+        RENDER_WORK.with(|work| work.set(0));
+        let mut warm = source;
+        assert_eq!(planner.transform(&mut warm, "s", 2), Ok(true));
+        assert_eq!(warm["input"].get(), expected);
+        assert_eq!(RENDER_WORK.with(|work| work.get()), 2,
+            "one cached integrity render plus one rebound consumer proof; no final duplicate");
+    }
+
+    #[test]
+    fn optimization_h1_ineligible_cache_needs_no_fingerprints() {
+        let source: RawMap = serde_json::from_str(r#"{"input":[{"role":"user","content":"current"}]}"#).unwrap();
+        let mut planner = History::new();
+        for scope in ["empty", "other"] {
+            FINGERPRINT_WORK.with(|work| work.set(0));
+            let mut body = source.clone();
+            assert_eq!(planner.transform(&mut body, scope, 1), Ok(false));
+            assert_eq!(body["input"].get(), source["input"].get());
+            assert_eq!(FINGERPRINT_WORK.with(|work| work.get()), 0,
+                "no semantic hashes for ineligible cache lookups");
+            let mut seed: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"}]}"#).unwrap();
+            planner.transform(&mut seed, "seed", 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn optimization_h4_member_views_borrow_opaque_raw_bytes() {
+        let raw = RawValue::from_string(format!(r#"{{"role":"developer","opaque":"{}","opaque":1,"\ud800":2}}"#, "authored".repeat(32_768))).unwrap();
+        let start = raw.get().as_ptr() as usize;
+        let end = start + raw.get().len();
+        let pairs = object_pairs(&raw).unwrap();
+        assert_eq!(pairs.len(), 4);
+        for (_, value) in pairs {
+            let ptr = value.get().as_ptr() as usize;
+            assert!(ptr >= start && ptr + value.get().len() <= end,
+                "validation must not copy native member payloads");
+        }
+    }
+
+
     #[test]
     fn pinned_history_scope_excludes_telemetry_binds_controls() {
         let cases = [
