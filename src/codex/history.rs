@@ -644,7 +644,7 @@ fn object_pairs(raw: &RawValue) -> Result<Vec<(String, &RawValue)>, String> {
         }
         at += 1;
         let mut values =
-            serde_json::Deserializer::from_str(&source[at..]).into_iter::<&RawValue>>();
+            serde_json::Deserializer::from_str(&source[at..]).into_iter::<&RawValue>();
         let value = values
             .next()
             .ok_or("missing history member")?
