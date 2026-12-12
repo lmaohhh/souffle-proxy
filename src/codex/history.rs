@@ -151,7 +151,7 @@ pub(crate) fn scope(
         ("authentication".encode_utf16().collect(), auth),
         ("controls".encode_utf16().collect(), Js::Object(controls)),
     ]);
-    Ok(digest(value.stringify_bounded(true, MAX_BYTES)?.as_bytes()))
+    value.digest_bounded(true, MAX_BYTES)
 }
 
 fn one_of(value: &Js, names: &[&str]) -> bool {
@@ -762,7 +762,7 @@ impl Item {
         self.fingerprint.get_or_init(|| {
             #[cfg(test)]
             FINGERPRINT_WORK.with(|work| work.set(work.get() + 1));
-            digest(self.value.stringify(true).as_bytes())
+            self.value.canonical_digest(true)
         })
     }
     fn fingerprint(&self) -> String {
@@ -1054,11 +1054,7 @@ impl History {
     }
 }
 fn window_hash(items: &[Item]) -> String {
-    digest(
-        Js::Array(items.iter().map(|item| item.value.clone()).collect())
-            .stringify(true)
-            .as_bytes(),
-    )
+    Js::digest_array(items.iter().map(|item| &item.value), true)
 }
 fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String> {
     canceled(cancel)?;

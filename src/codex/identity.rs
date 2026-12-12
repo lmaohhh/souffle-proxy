@@ -119,13 +119,13 @@ impl Js {
             Self::Object(_) => "[object Object]".encode_utf16().collect(),
         })
     }
-    pub(super) fn stringify_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+    fn serialized_size_bounded(&self, max: usize) -> Result<usize, String> {
         fn string_len(units: &[u16], max: usize) -> Result<usize, String> {
             let mut size = 2usize;
             for c in char::decode_utf16(units.iter().copied()) {
                 let n = match c {
                     Err(_) => 6,
-                    Ok('"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t') => 2,
+                    Ok('"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\u{d}' | '\t') => 2,
                     Ok(c) if c < ' ' => 6,
                     Ok(c) => c.len_utf8(),
                 };
@@ -176,11 +176,14 @@ impl Js {
             }
             Ok(total)
         }
-        size(self, max)?;
+        size(self, max)
+    }
+    pub(super) fn stringify_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+        self.serialized_size_bounded(max)?;
         Ok(self.stringify(stable))
     }
-    pub(super) fn stringify(&self, stable: bool) -> String {
-        fn quote(units: &[u16], out: &mut String) {
+    fn render(&self, stable: bool, out: &mut impl CanonicalOutput) {
+        fn quote(units: &[u16], out: &mut impl CanonicalOutput) {
             use std::fmt::Write;
             out.push('"');
             for ch in char::decode_utf16(units.iter().copied()) {
@@ -190,7 +193,7 @@ impl Js {
                     Ok('\u{8}') => out.push_str("\\b"),
                     Ok('\u{c}') => out.push_str("\\f"),
                     Ok('\n') => out.push_str("\\n"),
-                    Ok('\r') => out.push_str("\\r"),
+                    Ok('\u{d}') => { out.push('\\'); out.push('r'); }
                     Ok('\t') => out.push_str("\\t"),
                     Ok(c) if c < ' ' => {
                         let _ = write!(out, "\\u{:04x}", c as u32);
@@ -208,7 +211,7 @@ impl Js {
             let n = s.parse::<u32>().ok()?;
             (n != u32::MAX && n.to_string() == s).then_some(n)
         }
-        fn render(value: &Js, stable: bool, out: &mut String) {
+        fn render(value: &Js, stable: bool, out: &mut impl CanonicalOutput) {
             match value {
                 Js::Null => out.push_str("null"),
                 Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
@@ -244,9 +247,32 @@ impl Js {
                 }
             }
         }
+        render(self, stable, out);
+    }
+    pub(super) fn stringify(&self, stable: bool) -> String {
         let mut result = String::new();
-        render(self, stable, &mut result);
+        self.render(stable, &mut result);
         result
+    }
+    pub(super) fn canonical_digest(&self, stable: bool) -> String {
+        let mut out = CanonicalHash::new();
+        self.render(stable, &mut out);
+        out.finish()
+    }
+    pub(super) fn digest_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+        // Preserve the complete preflight and its original rejection order.
+        self.serialized_size_bounded(max)?;
+        Ok(self.canonical_digest(stable))
+    }
+    pub(super) fn digest_array<'a>(items: impl IntoIterator<Item = &'a Js>, stable: bool) -> String {
+        let mut out = CanonicalHash::new();
+        out.push('[');
+        for (index, value) in items.into_iter().enumerate() {
+            if index > 0 { out.push(','); }
+            value.render(stable, &mut out);
+        }
+        out.push(']');
+        out.finish()
     }
     pub(super) fn parse(raw: &str) -> Result<Self, String> {
         // Same body ceiling as existing native ingress; explicitly refuse view
@@ -415,6 +441,54 @@ impl Js {
             return Err("trailing JSON view input".into());
         }
         Ok(value)
+    }
+}
+
+// String and SHA consume the same exact JS canonical byte emitter. Buffer
+// small punctuation/UTF16 writes so SHA never receives pathological per-byte updates.
+trait CanonicalOutput: std::fmt::Write {
+    fn push(&mut self, value: char) {
+        self.write_char(value).expect("infallible canonical sink");
+    }
+    fn push_str(&mut self, value: &str) {
+        self.write_str(value).expect("infallible canonical sink");
+    }
+}
+impl<T: std::fmt::Write> CanonicalOutput for T {}
+struct CanonicalHash {
+    context: ring::digest::Context,
+    buffer: [u8; 8192],
+    used: usize,
+}
+impl CanonicalHash {
+    fn new() -> Self {
+        Self { context: ring::digest::Context::new(&ring::digest::SHA256), buffer: [0; 8192], used: 0 }
+    }
+    fn flush(&mut self) {
+        self.context.update(&self.buffer[..self.used]);
+        self.used = 0;
+    }
+    fn finish(mut self) -> String {
+        self.flush();
+        let hash = self.context.finish();
+        let mut out = String::with_capacity(64);
+        use std::fmt::Write;
+        for byte in hash.as_ref() { let _ = write!(out, "{byte:02x}"); }
+        out
+    }
+}
+impl std::fmt::Write for CanonicalHash {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.buffer.len() - self.used {
+            self.flush();
+        }
+        if text.len() >= self.buffer.len() {
+            self.context.update(text.as_bytes());
+        } else {
+            self.buffer[self.used..self.used + text.len()].copy_from_slice(text.as_bytes());
+            self.used += text.len();
+        }
+        Ok(())
     }
 }
 
@@ -616,7 +690,7 @@ impl AliasState {
             seed,
         ]);
         Ok(Some(Context {
-            key: digest(scope.stringify_bounded(false, 64 * 1024 * 1024)?.as_bytes()),
+            key: scope.digest_bounded(false, 64 * 1024 * 1024)?,
             original,
             active: None,
             rotated: false,
@@ -837,6 +911,23 @@ fn raw_string(value: &str) -> Result<Box<RawValue>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optimization_h3_borrowed_canonical_array_golden() {
+        let values = vec![
+            Js::parse(r#"{"10":1e21,"2":1e-6,"dup":1,"dup":2,"\ud800":"\udfff","💡":-0,"":1e999,"n":9007199254740993}"#).unwrap(),
+            Js::parse(r#"[null,true,false,1e-7,1e20,1e23,"a\nb\t\u0001\\\""]"#).unwrap(),
+        ];
+        for stable in [false, true] {
+            let owned = Js::Array(values.clone()).stringify(stable);
+            assert_eq!(Js::digest_array(values.iter(), stable), digest(owned.as_bytes()));
+            for value in &values {
+                assert_eq!(value.canonical_digest(stable), digest(value.stringify(stable).as_bytes()));
+                assert_eq!(value.digest_bounded(stable, 1), Err("codex JSON serialization exceeds bound".into()));
+            }
+        }
+        assert_eq!(Js::digest_array(std::iter::empty::<&Js>(), true), digest(b"[]"));
+    }
+
     #[test]
     fn explicit_context_precedes_fallback() {
         let body = serde_json::from_str(r#"{"model":"synthetic","input":[{"role":"user","content":"authored"}],"prompt_cache_key":"cache"}"#).unwrap();
