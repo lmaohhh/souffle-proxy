@@ -433,6 +433,32 @@ fn prepare_payload(
     ))
 }
 
+// Only model is a pre-routing authority shared with a selected Off slot.
+// Keep unknown/control values raw so this check does not narrow native JSON.
+fn validate_model_duplicates(bytes: &[u8]) -> Result<(), String> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    struct Routing;
+    impl<'de> Visitor<'de> for Routing {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a native Responses object with one model")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut seen_model = false;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "model" && std::mem::replace(&mut seen_model, true) {
+                    return Err(serde::de::Error::custom("duplicate native routing model"));
+                }
+                let _: &RawValue = map.next_value()?;
+            }
+            Ok(())
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    parser.deserialize_map(Routing).map_err(|_| "Ambiguous or malformed native routing model".to_string())?;
+    parser.end().map_err(|_| "Trailing native request data".to_string())
+}
+
 pub(crate) async fn raw_path(
     state: Arc<AppState>,
     bytes: Bytes,
@@ -442,6 +468,13 @@ pub(crate) async fn raw_path(
     options: RequestOptions,
 ) -> Response {
     let raw_len = bytes.len();
+    // A duplicate model can hide which slot is selected. Feature-only controls
+    // are checked after routing, preserving ordinary Off-slot admission.
+    if options.operation==Operation::Create && state.slots.iter().any(|slot|slot.config.codex.enabled) {
+        if let Err(message)=validate_model_duplicates(&bytes) {
+            return local_error(&state,StatusCode::BAD_REQUEST,&message);
+        }
+    }
     let map: BTreeMap<String, Box<RawValue>> = match serde_json::from_slice(&bytes) {
         Ok(map) => map,
         Err(e) => {
@@ -452,7 +485,6 @@ pub(crate) async fn raw_path(
             )
         }
     };
-    drop(bytes);
     let model = map
         .get("model")
         .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
@@ -508,6 +540,12 @@ pub(crate) async fn raw_path(
         select_slot_index(&state, &model, ApiMode::ChatCompletions)
     };
     let preset = state.slots[slot_index].clone();
+    if options.operation==Operation::Create && preset.config.codex.enabled {
+        if let Err(message)=crate::codex::controller::validate_control_duplicates(&bytes) {
+            return local_error(&state,StatusCode::BAD_REQUEST,&message);
+        }
+    }
+    drop(bytes);
     match preset.config.api_mode {
         ApiMode::Responses if options.operation != Operation::Messages => {}
         ApiMode::Messages if options.operation == Operation::Messages => {}
@@ -621,6 +659,8 @@ struct Metadata {
     status: Option<String>,
     usage: Option<NativeUsage>,
     response: Option<Box<Metadata>>,
+    // Observe non-null error presence without allocating opaque error payloads.
+    error: Option<serde::de::IgnoredAny>,
 }
 
 fn has_generated_delta(value: &Value) -> bool {
@@ -658,6 +698,7 @@ struct Observation {
     copied_data_bytes: usize,
     malformed: bool,
     skip_lf: bool,
+    event_error: bool,
 }
 
 impl Observation {
@@ -706,7 +747,7 @@ impl Observation {
         };
         match terminal {
             Some("response.completed" | "completed" | "message_stop") => {
-                self.terminal = Terminal::Completed
+                if self.terminal != Terminal::Failed { self.terminal = Terminal::Completed; }
             }
             Some(
                 "response.failed"
@@ -718,6 +759,10 @@ impl Observation {
                 | "cancelled",
             ) => self.terminal = Terminal::Failed,
             _ => {}
+        }
+        if value.error.is_some() || body.error.is_some()
+            || value.response.as_ref().is_some_and(|nested| nested.error.is_some()) {
+            self.terminal = Terminal::Failed;
         }
         if let Some(usage) = &body.usage {
             self.usage = Some(UsageStats {
@@ -745,6 +790,8 @@ impl Observation {
         }
         self.skip_lf = terminator == b'\r';
         if line.is_empty() {
+            let event_error=std::mem::take(&mut self.event_error);
+            if event_error { self.terminal=Terminal::Failed; }
             if self.data.is_empty() {
                 return false;
             }
@@ -755,6 +802,9 @@ impl Observation {
             // Metadata owns everything it needs; retain the event allocation after use.
             self.data.clear();
             return generated_delta;
+        }
+        if line.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"event:")) {
+            self.event_error=line[6..].trim_ascii().eq_ignore_ascii_case(b"error");
         }
         if let Some(data) = line.strip_prefix(b"data:") {
             let data = data.strip_prefix(b" ").unwrap_or(data);
@@ -909,6 +959,46 @@ pub(crate) async fn preflight_create_stream(
                 upstream.prepend_buffered(buffered, None);
                 return PreflightResult::TimedOut;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_sticky_regression {
+    use super::*;
+    #[test]
+    fn direct_error_event_stays_failed_across_every_split_and_completed_tail() {
+        let text=b"event: error\ndata: {\"code\":\"session_expired\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+        for split in 0..=text.len() {
+            let mut observer=Observation::default();
+            observer.feed(&text[..split],1024);
+            observer.feed(&text[split..],1024);
+
+            assert_eq!(observer.terminal,Terminal::Failed,"split={split}");
+        }
+    }
+
+    #[test]
+    fn early_failure_is_not_erased_by_later_completed_tail() {
+        let mut observer = Observation::default();
+        let failed: Metadata = serde_json::from_str(r#"{"type":"response.failed","response":{"status":"failed"}}"#).unwrap();
+        let complete: Metadata = serde_json::from_str(r#"{"type":"response.completed","response":{"status":"completed"}}"#).unwrap();
+        observer.value(&failed,true);
+        observer.value(&complete,true);
+        assert_eq!(observer.terminal, Terminal::Failed);
+    }
+    #[test]
+    fn buffered_top_and_nested_errors_are_failures_even_with_completed_status() {
+        for text in [
+            r#"{"status":"completed","error":{"code":"bad"}}"#,
+            r#"{"status":"completed","response":{"error":{"code":"bad"}}}"#,
+            r#"{"status":"incomplete"}"#,
+            r#"{"status":"failed"}"#,
+        ] {
+            let mut observer=Observation::default();
+            let metadata: Metadata=serde_json::from_str(text).unwrap();
+            observer.value(&metadata,false);
+            assert_eq!(observer.terminal,Terminal::Failed,"{text}");
         }
     }
 }
@@ -1163,6 +1253,15 @@ pub(crate) async fn forward(
         } else {
             0
         };
+        if preflight_timed_out && prefetched_chunks_remaining == 0
+            && operation == Operation::Create && preset.config.codex.enabled
+        {
+            // HTTP/1 buffers the head before polling this body. A synchronous
+            // first-poll error discards it before poll_flush runs. Give the
+            // server one Pending boundary, without DATA or a new idle timer;
+            // the known timeout still fails the body and can never reopen retry.
+            tokio::task::yield_now().await;
+        }
         loop {
             if preflight_timed_out && prefetched_chunks_remaining == 0 {
                 terminal.store(2, Ordering::Relaxed);

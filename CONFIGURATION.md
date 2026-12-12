@@ -35,7 +35,7 @@ Start from the [minimal preset](README.md#2-put-configuration-beside-the-executa
 | Multiple models, keys, or bases in a preset | Supported | Multiple keys only; one model/base | Rejected |
 | Preset model forced | Yes | Yes | Yes |
 | Body injection | Whole top-level values; protect `messages`, `stream`, `model` | Create only; protect `input`, `model`, `stream`, `store`; special reasoning/include merges | Whole top-level values; protect `messages`, `stream`, `model` |
-| Message prepend/append, folding, repetition guard | Available | Bypassed | Bypassed |
+| Chat-only prepend/append, CoT folding, repetition guard | Available | Bypassed | Bypassed |
 | HTTP/3, Zstandard, extra headers, session filter | Available | Available | Available |
 | Native caller metadata/query forwarding | Not the native forwarding path | Yes, subject to protected headers/filter | Yes, subject to protected headers/filter |
 | Extra operations | — | `/v1/responses/compact`, `/v1/responses/input_tokens`, if upstream supports them | No additional Messages operation here |
@@ -54,8 +54,8 @@ The root config contains `presets`, an object keyed by preset name, and optional
 |---|---|---|
 | `api_mode` | String; `"chat_completions"` | Select the client's wire protocol, not the model family. See the protocol matrix. |
 | `model` | Required nonempty string or array | Actual upstream model ID(s), not local slot IDs. Multiple entries rotate in chat; retries can advance to an alternative model. |
-| `models` | Alternate spelling of `model` | Takes precedence if both are present. Prefer one spelling. |
-| `alias`, `aliases`, `model_alias`, `model_aliases` | String or array; absent | Compatibility inputs that append upstream model candidates—not client-side display names. Only the first present alias field is consulted; avoid mixing them. |
+| `models` | Alternate spelling of `model` | Use one spelling only; providing both is rejected as ambiguous routing. |
+| `alias`, `aliases`, `model_alias`, `model_aliases` | String or array; absent | Compatibility inputs that append upstream model candidates—not client-side display names. Use at most one alias spelling; multiple spellings are rejected. |
 | `key_env` | String or array; `"SOUFFLE_API_KEY"` | Environment variable name(s), never key values. Multiple keys rotate per upstream attempt in Chat and Responses, including retries; all must resolve at startup. |
 | `upstream_bases` | Nonempty URL array; a string is also accepted | Provider API base(s), e.g. `https://api.example.com/v1`. Chat failover handles connection failures; a reachable host's HTTP error is not an instruction to rotate bases. |
 | `inject` | Object; `{}` | Force top-level body values. Nested objects are replaced whole in Chat/Messages; Responses has special rules above. |
@@ -68,7 +68,209 @@ The root config contains `presets`, an object keyed by preset name, and optional
 | `extra_headers` | Object of string values; `{}` | Case-insensitive replacement of allowed outbound headers after built-in/native headers. Session filtering runs afterward. |
 | `session_filter` | `false`, `true`, or mode object; off | Strip/rotate blacklisted metadata. See the interaction warnings below. |
 
-Unknown fields are not a reliable validation mechanism: a misspelled option may be ignored. Check current source and startup diagnostics rather than assuming the presence of a JSON key means it took effect.
+Unrelated unknown fields can still be ignored and preserved, so an arbitrary JSON
+key is not proof a setting took effect. Recognized preset fields and routing
+containers are duplicate-checked across **all presets**, even when the new mode is
+off. Multiple `model`/`models` or alias spellings are rejected. Feature-like
+misspellings, misplaced controls and case-colliding extra headers fail validation;
+this is a shared config-admission tightening, not a silent old-config migration.
+Unrelated opaque values/bytes are preserved by the writer; invalid input is never
+repaired. Check source and startup diagnostics for any other option.
+
+## souffle-codex development contract
+
+This section describes the source-level contract of the 1.2.1-derived mode, **not
+final-executable acceptance or a deployment instruction**. Keep it off until the
+exact artifact/configuration is accepted. Installed app-server/schema/provider
+compatibility, final-hash H2/H3/legacy coverage, fresh PGO, Windows conflict-console
+visual/timing checks and extended continuity evidence are still pending for the
+final release. Existing classic behavior remains a required compatibility gate;
+a source description is not a recorded suite PASS.
+
+| Preset control | Type / default | Boundary |
+|---|---|---|
+| `souffle-codex` | Boolean; missing/false off | True requires `api_mode:"responses"`; preset scope only. |
+| `souffle-codex-fold-policy` | `"maximal"` only; default maximal | `windowed` is rejected, not a hidden recovery stage. |
+| `souffle-codex-keep-turns` | Absent, or exactly the JSON integer `100`; ignored | No implicit threshold/target. Other numbers, strings, null and fractional spellings are invalid, even with the mode off. |
+| `souffle-codex-rotate-after` | JSON integer `0..9007199254740991`; default `0` | Reactive-only default. Positive deliberate K counts actual admitted attempt preparations; K+1 rotates, retries count. No provider cap is assumed. |
+
+`SOUFFLE_MAX_RETRY` is a **launch environment variable**, not a preset JSON control.
+It defaults to 15, accepts positive platform-representable integers above 15, and
+uses the existing fallback 15 for unset/zero/negative/nonnumeric/overflow input.
+For enabled Create it is one total physical-send allowance N, including the first
+send, across HTTP/transport/session causes. No free/transport/session pool extends
+N. Alias preparations are distinct from physical submissions; a committed
+preparation is not rolled back by a later local serialization/connection failure.
+No new preparation/credential/rotation may be allocated after allowance exhaustion.
+The subsidiary fold/keep/rotate controls are validated even when the switch is off.
+
+Classic strip or rotate plus new true in the **same preset** is fatal, including
+unused/default presets. Normal Windows CMD displays the exact text
+`turn off either the stripping or nayumi`, large/bold/red for 10 seconds, then exits
+only the proxy nonzero. Explicit `--headless` exits immediately with no new window.
+Separate valid presets can use different modes. No auto-migration/disable/precedence.
+Feature controls are duplicate-aware; root/misplaced/lookalike keys and ambiguous
+routing containers are not a way to enable a mode. Invalid config is never repaired
+or rewritten, and diagnostics must not echo secrets.
+
+| Operation | New-mode work |
+|---|---|
+| Admitted `/v1/responses` or `/responses` Create | Maximal fold, source-compatible alias preparation and bounded precommit recovery. Existing shape/stateless/slot admission wins. |
+| Caller compact/input_tokens, versioned or not | Existing native validation/injection/retry boundary, no new fold/alias/event checkpoint work. |
+| Chat Completions / Messages | New true is invalid for these presets; ordinary/classic operation unchanged. |
+| Health/models/stats/rejected/stored routes | No new recovery send/state creation. `/stats` schema stays unchanged. |
+
+Maximal protects the latest exact lowercase user **group**, not the whole following
+suffix; eligible trailing completed groups may fold. Linked calls/results merge;
+unsafe/opaque/authority/unsupported media remain native under source rules. Added
+worker `agent_message`, `author`, `namespace` and
+`internal_chat_message_metadata_passthrough` are recognized only with the existing
+plain-metadata restrictions; encrypted/signed/binary-bearing metadata stays native.
+Literal archive recognition, source media limits, fallback collisions and supported
+raw-value rules are compatibility limits, not a universal losslessness guarantee.
+Fold cache 64 entries/32MiB/24h and alias state 2048 entries/24h stay RAM-only. Restart
+loses them; no disk cache, new estimate headers or history-metrics subsystem.
+
+Supported seed precedence: `session_id`, `x-session-id`, `session-id`,
+`x-codex-session-id` headers, body `session_id`, body `conversation_id`, then nonempty
+`prompt_cache_key`, then first exact user JSON. Explicit strings use JS UTF-16 length
+<=4096. No seed means no anonymous bucket. Effective selected auth/model/base scopes
+aliases; caller credentials do not own them. Equal supported carriers coordinate;
+independent cache routing is unchanged. Retry preparations and physical sends are
+distinct. Five reactive rotations are a **sublimit inside N**, not five extra sends.
+Every authorized retry waits locally with 1/2/4/8/16-second centers and ±25% jitter;
+the base is capped **before** jitter, not a strict final 16-second maximum.
+`Retry-After` does not schedule retries (it may still be forwarded in a final
+response). There is no automatic compact endpoint/trigger/Chat summary.
+
+For enabled Create, charged transport failures and response-header timeouts may
+be retried **before downstream commitment**, within N and local waits. Such
+ambiguous POST retries can repeat billed or upstream work; the allowance is not
+exactly-once delivery. This differs from app-server recovery: an uncertain
+`thread/start` or `turn/start` stays reserved and is never automatically resent.
+Accepted downstream response head (even with zero body) or substantive output
+closes HTTP replay. Safe complete-event inspection examines at most 256 KiB (or the
+smaller configured body cap) before forwarding; unknown/malformed/substantive
+frames and inspection limits may close recovery earlier. Original prefix,
+overflow chunk and remainder are retained, not reserialized or spliced from a new
+generation. Failed/incomplete HTTP 200 and sticky stream errors are not success;
+EOF/reset must not invent completed/DONE. Native successful response encoding
+remains identity-only; capsules do not enable compressed-success SSE.
+
+### Observer, paths and current-state storage
+
+An enabled active mode watches **all local chats in the selected Codex home**, not
+only this preset's traffic. Exact trigger:
+
+```text
+stream disconnected before completion: Encrypted function output content could not be decrypted or decoded
+```
+
+It must be a matching WARN/ERROR row in the selected home's `logs_2.sqlite`, under
+`codex_core::responses_retry%` or `codex_core::session%`. Text in a client request
+or generated response is not incident authority; there is no generic context/
+429/session-error trigger. New/replaced database cursors baseline current MAX(id),
+so old incidents are not replayed to reconstruct cleaned history. Latest failed turn,
+ancestry/no-newer-work, active descendants, goals/archive/Stop and current source
+permission checks remain mandatory. Automatic continuation requires supported
+`never` plus saved plaintext requests. Interactive approvals/input, unsupported
+settings, missing IDs or uncertain effects remain **review**, never auto-approval.
+**Local-account trust.** Recovery launches your separately installed native Codex
+`app-server --stdio` as an owned child. You trust your local OS account and the
+operator-selected installation. Absolute-path/type/canonicalization, compatible
+reparse and best-effort boundary identity checks remain, with private recovery-store
+ACLs and atomicity. Selected-home snapshots do not hold restrictive lifetime
+home/ancestry deny-write/delete pins, and launch does not require the former full
+execution-volume-root ACL predicate. Writable ancestors can change paths between
+validation and native opens; these checks are not continuous home/image binding
+or hostile-local-user isolation. No fork, embedded Codex, VM or broker is supplied.
+No wrapper `.cmd`/`.ps1`, helper extraction, Node/Python worker/service/autostart.
+Preparation and continuation are real model turns and Codex-owned history writes;
+preparation's requested no-tools behavior is not enforced tool isolation. A single
+completed preparation turn, not a verified exact marker/tool ban, is the source
+readiness rule. Source provider/model/effort/cwd/supported permission settings are
+checked again against the **new destination**; no provider fallback, source
+resume/fork/decryption or full Desktop/plugin/connector/goal clone is promised.
+Default app-server limits are 2 MiB/frame, 8 queued frames, 60 seconds per RPC/
+turn-wait and a 2-second owned-child shutdown grace. A timeout closes send
+authority; it does not establish that external work stopped. No installed native
+version has been exercised by this documentation pass.
+
+| Launch environment | Resolution / explicit failure |
+|---|---|
+| `SOUFFLE_CODEX_HOME` | Takes precedence over standard `CODEX_HOME`, then current OS user's `.codex`. Selected home's all-chat scope is deliberate. |
+| `SOUFFLE_CODEX_EXECUTABLE` | Native executable override; explicit bad path means recovery unavailable, not fallback to another install. Otherwise bounded verified native candidates/PATH only. |
+| `SOUFFLE_CODEX_STORE` | Replaces store root; canonical-home fingerprint is still appended. Empty/malformed overrides fail recovery config, never become CWD-relative. |
+
+Windows default root: `%LOCALAPPDATA%\souffle-proxy\codex-recovery`. macOS rule:
+`$HOME/Library/Application Support/souffle-proxy/codex-recovery`; Linux rule:
+`$XDG_STATE_HOME/souffle-proxy/codex-recovery` or
+`$HOME/.local/state/souffle-proxy/codex-recovery`. Rules are not cross-platform
+execution certification. Validate ownership/reparse/home-store separation before
+automatic work. Process environment wins; no registry polling/discovery writeback.
+The verified Windows npm-native tail under `%APPDATA%` is
+`npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe`;
+do not substitute the adjacent launcher.
+
+```powershell
+# Current launch environment only; choose your reviewed native CLI.
+$env:SOUFFLE_CODEX_HOME = Join-Path $HOME '.codex'
+$env:SOUFFLE_CODEX_EXECUTABLE = 'C:\PATH\TO\NATIVE\codex.exe'
+$env:SOUFFLE_CODEX_STORE = Join-Path $env:LOCALAPPDATA 'souffle-proxy\codex-recovery'
+```
+
+Persistent Windows users may set these exact names with
+`[Environment]::SetEnvironmentVariable(name,value,'User')`, verify via
+`[Environment]::GetEnvironmentVariable(name,'User')`, then use a refreshed launcher.
+Do not change PATH with `setx`, embed API keys or overwrite unrelated clients'
+`CODEX_HOME`. No live restart is implied.
+
+```bash
+export SOUFFLE_CODEX_HOME="$HOME/.codex"
+export SOUFFLE_CODEX_EXECUTABLE='/ABSOLUTE/PATH/TO/VERIFIED/native-codex'
+export SOUFFLE_CODEX_STORE="$HOME/.local/state/souffle-proxy/codex-recovery"
+```
+
+Unset the three feature overrides to restore compiled defaults. Missing CLI or
+unsupported schema makes recovery unavailable while valid HTTP traffic may remain.
+
+**No disk logs**; stdout/stderr only. Exception: currently necessary immutable
+checkpoint at Zstd21 (<=2MiB compressed/4MiB decoded), tiny current receipt at 10
+(<=16KiB compressed/64KiB decoded). Decoder window 8MiB; active store 64MiB/1024 units;
+pending queue 256; at most 4 workers/home and one elected volatile controller.
+The service polls about every 5 seconds; queue, worker and capsule ceilings are
+fixed implementation bounds, not new tuning knobs or a total process-RAM promise.
+Home identity, not port/preset/store choice, owns election: a standby serves HTTP
+without a second recovery controller. A mutex transfers ownership, not cleaned
+completed-event memory. The two-claims/root/hour limit uses live RAM and necessary
+active-session facts; cleanup plus restart does not preserve the whole window.
+Export retains at most 8 source chats, 6,000 characters/item and 48,000 context
+characters, subject to source prioritization/redaction. Decoder window is not the
+Zstd21 encoder's working-memory bound; encoder cost remains to be measured.
+Static checkpoint is sealed once/incident in RAM, never saved per normal turn/poll/
+heartbeat; ordinary HTTP/fold/alias/cache/status work causes no recovery writes.
+Receipts replace only essential current authority, no append journal. Finished,
+resolved or explicitly abandoned work with no dependencies is cleaned, without
+terminal tombstones. Unknown outcome is not deletion/resend authority. No plaintext
+spill/extraction; Zstd is not encryption. Export remains bounded/redacted, not a full
+transcript or exhaustive secret detector. Codex still owns its own history writes.
+
+For review: use the bounded console reason/known destination ID to inspect the
+**new destination** in Codex; do not repeat uncertain creates/turns. To stop new
+recovery, stage all relevant `souffle-codex:false` and restart only an owned proxy
+when safe; shutting it down does not prove accepted external work stopped. There
+is no review HTTP endpoint, operator CLI, review web UI or automatic approval in
+this implementation. Storage has explicit resolved/abandoned cleanup dispositions,
+but no exposed operator command invokes them: unresolved manual abandonment needs
+a separately reviewed maintenance path, not an invented command or deleting files
+to force retry. Completed-history cleanup+restart loses past dedupe/rate/chain
+memory; active sealed reservations can be reconciled, but permanent exactly-once
+is not promised.
+
+For rollback stage a **binary+compatible config+arguments** pair: disable/remove new
+controls, retain old classic choices, preserve `.env`. An old binary ignoring new
+keys is not new recovery support. Never replace a serving/agent-hosting proxy merely
+to refresh environment variables; activation remains operator-controlled.
 
 ## Environment overrides
 
@@ -78,10 +280,10 @@ Set these in the shell, service, or launcher environment that starts the proxy. 
 |---|---|---|
 | `SOUFFLE_PROXY_HOST` | `127.0.0.1` | Change the listener address only with access controls in place; the proxy has no inbound authentication. |
 | `SOUFFLE_PROXY_PORT` | `8799` | Avoid a port conflict or match your client setup. |
-| `SOUFFLE_MAX_CONCURRENCY` | `20`; positive integer | Bound in-flight upstream work; more is not automatically faster. |
+| `SOUFFLE_MAX_CONCURRENCY` | `40`; positive integer | Bound in-flight upstream work; more is not automatically faster. |
 | `SOUFFLE_CONNECT_TIMEOUT` | `30.0` seconds | Adjust connection establishment allowance. |
 | `SOUFFLE_READ_TIMEOUT` | `600.0` seconds | Bound upstream response/individual body waits. This is not a total generation or TTFT deadline. |
-| `SOUFFLE_MAX_RETRY` | `15`; positive integer | Total attempt budget, including the first attempt—not 15 additional retries. |
+| `SOUFFLE_MAX_RETRY` | `15`; positive platform-representable integer | Total attempts including first; >15 supported, invalid/zero falls back to 15. Enabled Create counts physical submissions inside one allowance, without ordinary/chat free reconnects. |
 | `SOUFFLE_MAX_BODY_BYTES` | `67108864` (64 MiB) | Bound request bodies; raise only for a real payload need. |
 | `SOUFFLE_KEEPALIVE_EXPIRY` | `60.0` seconds; `0` disables | Set the HTTP/2 PING keepalive interval, despite the variable's name. Not the HTTP/3 idle-timeout knob. |
 | `SOUFFLE_HTTP3` | Unset: preset; `1`/`true` on, `0`/`false` off | Force transport across presets, typically for comparison/troubleshooting. |
@@ -134,11 +336,28 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 | Unattended use | Always pass `--headless --preset NAME`; `default` does not excuse a missing headless preset. |
 | Two chat presets | Pass two names; local `deepseek-sol` selects slot 2, other IDs slot 1. |
 | Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
-| Chat HTTP 400 from a flaky relay | `cargo build --release --features retry-400` is an explicit compile-time opt-in. Default builds do not retry 400; genuinely bad requests will not improve by repetition. |
-| Native HTTP 400 | Always terminal, including with `retry-400`. Native errors retain upstream status/body/relevant headers rather than Chat's edge-error translation. |
-| Responses SSE `response.failed` before output | Can retry before the first generated delta while holding the bounded initial prefix (32 KiB guard); retries keep the same model/body/session reservation; configured keys advance round-robin on each attempt. |
-| Ambiguous native transport failure, timeout, or failure after forwarding | No automatic replay. The client decides whether another generation is appropriate. |
+| Chat HTTP 400 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry 400; genuinely bad requests will not improve by repetition. |
+| Native HTTP 400 | Ordinary/classic path remains terminal, including with `retry-400`. New Codex mode may react only to selected structured session/request-limit errors before commitment, inside shared N. Native status/body/relevant headers are retained on final forwarding. |
+| Responses SSE `response.failed` before output | Ordinary/classic native path can retry while holding its bounded 32 KiB prefix; body/model/classic reservation stay stable and configured keys advance. Codex-mode recovery instead uses its shared physical-send allowance and source-compatible per-attempt alias preparation; see the development contract above. |
+| Ambiguous native transport failure/timeout | Ordinary/classic native paths do not replay. Enabled Codex Create may retry charged precommit HTTP failures inside N, with duplicate-work risk; uncertain recovery RPCs never resend. |
+| Downstream native head/output already committed | No automatic replay, including a committed head with zero body. The client decides whether another generation is appropriate. |
 | Chat stream fails after output | The transfer breaks rather than silently succeeding; the client owns recovery. Selected pre-output resets have a separate capped eight-reconnect budget. |
+
+## Build and acceptance status
+
+See [build, verification and release evidence](README.md#build-verification-and-release-evidence)
+for locked default/retry-400 tests and all-target Clippy commands, ordinary versus
+PGO builds, exact-executable checks and the pending artifact/source/control receipt.
+Do not infer final acceptance from this configuration table or a source test.
+Native app-server/schema/provider compatibility and non-Windows execution remain
+uncertified here; fresh PGO and extended same-hash continuity need actual evidence.
+The eight-hour/20,000-submission soak and separate slot-swap/compatibility windows
+are not replaced by short fixture runs. Console-only output and current-state
+storage bounds apply during checks too; retain compact authored aggregate receipts,
+not request/protocol stream dumps. Authored loopback/native-peer results cover only
+the recorded synthetic cases, not whole-system privacy: interception/observation
+limits and unexercised filesystem classes remain; Zstd is not encryption and Codex
+still writes its own history. Activation and rollback remain owner-controlled.
 
 ## Upgrading from Brotli
 

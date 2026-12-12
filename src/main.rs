@@ -42,6 +42,9 @@ use futures_util::StreamExt;
 use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+mod codex;
+mod process_exit;
+mod retry_wait;
 mod responses;
 mod session_filter;
 mod upstream;
@@ -202,6 +205,7 @@ struct Preset {
     extra_headers: HeaderOverrides,
     /// Nayumi-compatible stripping/rotation, disabled unless opted in.
     session_filter: session_filter::SessionFilterConfig,
+    codex: codex::config::CodexConfig,
 }
 
 impl Preset {
@@ -367,6 +371,8 @@ impl Preset {
             None => HeaderOverrides::default(),
         };
         let session_filter = session_filter::SessionFilterConfig::parse(name, obj.get("session_filter"))?;
+        let codex = codex::config::CodexConfig::parse(name, obj).map_err(|e| e.to_string())?;
+        codex.validate(name, api_mode == responses::ApiMode::Responses, session_filter.enabled()).map_err(|e| e.to_string())?;
         let inject_raw = inject_to_raw(&inject)?;
         let models_raw = models_to_raw(&models)?;
         let prepend_raw = messages_to_raw_fragment(&prepend_messages)?;
@@ -403,6 +409,7 @@ impl Preset {
             souffle_pout,
             extra_headers,
             session_filter,
+            codex,
         })
     }
 }
@@ -462,29 +469,25 @@ type ConfigData = (Option<String>, Vec<Preset>);
 
 /// Load config.json. Ok(None) = file absent (first run); Err = present but broken
 /// (fatal — never silently overwrite a user's config).
-fn load_config_file() -> Result<Option<ConfigData>, String> {
-    let path = config_json_path();
-    if !path.is_file() {
-        return Ok(None);
+fn parse_config_text(text: &str) -> Result<ConfigData, codex::config::ConfigError> {
+    let document = codex::config::ConfigDocument::parse(text.to_owned())?;
+    let mut presets = document.presets()?.into_iter()
+        .map(|(name, value)| Preset::from_value(&name, &value).map_err(Into::into))
+        .collect::<Result<Vec<_>, codex::config::ConfigError>>()?;
+    presets.sort_by(|a, b| a.name.cmp(&b.name)); // Retain the classic menu/default ordering.
+    Ok((document.default_name(), presets))
+}
+
+fn load_config_at(path: &std::path::Path) -> Result<Option<ConfigData>, codex::config::ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_config_text(&text).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(codex::config::ConfigError::Invalid(format!("read config.json: {error}"))),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read config.json: {e}"))?;
-    let root: Value = serde_json::from_str(&text).map_err(|e| format!("parse config.json: {e}"))?;
-    let default = root
-        .get("default")
-        .and_then(|d| d.as_str())
-        .map(String::from);
-    let presets_obj = root
-        .get("presets")
-        .and_then(|p| p.as_object())
-        .ok_or_else(|| "config.json missing 'presets' object".to_string())?;
-    let mut presets = Vec::new();
-    for (k, v) in presets_obj {
-        presets.push(Preset::from_value(k, v)?);
-    }
-    if presets.is_empty() {
-        return Err("config.json 'presets' is empty".to_string());
-    }
-    Ok(Some((default, presets)))
+}
+
+fn load_config_file() -> Result<Option<ConfigData>, codex::config::ConfigError> {
+    load_config_at(&config_json_path())
 }
 
 /// Resolve the API secret from the process env first, then a .env beside the exe.
@@ -582,6 +585,7 @@ struct Config {
     extra_headers: HeaderOverrides,
     /// Per-preset optional identifier filtering/rotation.
     session_filter: session_filter::SessionFilterConfig,
+    codex: codex::config::CodexConfig,
 }
 
 /// Timeout from an env var parsed as f64 seconds. Negative, non-finite, or
@@ -598,7 +602,7 @@ fn env_timeout(name: &str, default_secs: f64) -> Duration {
                     "[FATAL] {} is too large to represent as a Duration (got {})",
                     name, v
                 );
-                std::process::exit(1);
+                crate::process_exit::exit(1);
             })
         }
         Some(v) => {
@@ -606,10 +610,14 @@ fn env_timeout(name: &str, default_secs: f64) -> Duration {
                 "[FATAL] {} must be a finite, non-negative number of seconds (got {})",
                 name, v
             );
-            std::process::exit(1);
+            crate::process_exit::exit(1);
         }
         None => Duration::from_secs_f64(default_secs),
     }
+}
+
+fn resolve_max_retry(value: Option<&str>) -> usize {
+    value.and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(15)
 }
 
 fn resolve_zstd_enabled(preset: Option<bool>, value: Option<&str>) -> bool {
@@ -634,7 +642,7 @@ impl Config {
             .ok()
             .and_then(|c| c.parse().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(20);
+            .unwrap_or(40);
         let connect_timeout = env_timeout("SOUFFLE_CONNECT_TIMEOUT", 30.0);
         if env::var("SOUFFLE_WRITE_TIMEOUT").is_ok() {
             log(
@@ -645,11 +653,7 @@ impl Config {
         let read_timeout = env_timeout("SOUFFLE_READ_TIMEOUT", 600.0);
         let keepalive_expiry = env_timeout("SOUFFLE_KEEPALIVE_EXPIRY", 60.0);
         // Retry generosity: 15 attempts (1s->16s backoff), tunable via SOUFFLE_MAX_RETRY.
-        let max_retry = env::var("SOUFFLE_MAX_RETRY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(15);
+        let max_retry = resolve_max_retry(env::var("SOUFFLE_MAX_RETRY").ok().as_deref());
         let max_body_bytes = env::var("SOUFFLE_MAX_BODY_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -693,7 +697,7 @@ impl Config {
                         "[FATAL] Secret env var '{}' (from preset '{}') not found in environment or .env beside the exe",
                         env_name, preset.name
                     );
-                    std::process::exit(1);
+                    crate::process_exit::exit(1);
                 })
             })
             .collect();
@@ -707,7 +711,7 @@ impl Config {
                         "[FATAL] Secret env var '{}' (from preset '{}') contains a character that is invalid in an HTTP header value: {}",
                         env_name, preset.name, e
                     );
-                    std::process::exit(1);
+                    crate::process_exit::exit(1);
                 })
             })
             .collect();
@@ -740,6 +744,7 @@ impl Config {
             http3_enabled,
             extra_headers: preset.extra_headers.clone(),
             session_filter: preset.session_filter,
+            codex: preset.codex,
         }
     }
 }
@@ -856,12 +861,13 @@ fn log_startup_features(config: &Config) {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "[Souffle-Proxy] Features (preset '{}', api_mode: {}): souffle_pout: {} | degen_repeat: {} | session_filter: {}{}",
+        "[Souffle-Proxy] Features (preset '{}', api_mode: {}): souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
         config.preset_name,
         config.api_mode.as_str(),
         if config.souffle_pout { "ON" } else { "OFF" },
         if config.degen_repeat { "ON" } else { "OFF" },
         config.session_filter.startup_label(),
+        config.codex.startup_label(),
         if config.api_mode == responses::ApiMode::Responses {
             " | chat-only guards bypassed for native Responses"
         } else if config.api_mode == responses::ApiMode::Messages {
@@ -3500,6 +3506,9 @@ async fn dispatch_upstream(
     active_guard: ActiveRequestGuard,
     mut options: responses::RequestOptions,
 ) -> Response {
+    if preset.config.codex.enabled && options.operation==responses::Operation::Create {
+        return codex::runtime::dispatch(state,preset,payload,is_stream,req_id,t_start,permit,active_guard,options).await;
+    }
     // Freeze correlation once per logical request before serialization and retry.
     let session_plan = if preset.config.session_filter.enabled() {
         let mut metadata = options.headers.clone();
@@ -3758,7 +3767,7 @@ async fn dispatch_upstream(
                             ),
                             Some(&req_id),
                         );
-                        tokio::time::sleep(delay).await;
+                        retry_wait::sleep(delay).await;
                         attempt += 1;
                         continue;
                     }
@@ -3794,7 +3803,7 @@ async fn dispatch_upstream(
                                     ),
                                     Some(&req_id),
                                 );
-                                tokio::time::sleep(delay).await;
+                                retry_wait::sleep(delay).await;
                                 attempt += 1;
                                 continue;
                             }
@@ -3893,7 +3902,7 @@ async fn dispatch_upstream(
                         &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                         Some(&req_id),
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_wait::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }
@@ -4006,7 +4015,7 @@ async fn dispatch_upstream(
                                             ),
                                             Some(&req_id),
                                         );
-                                        tokio::time::sleep(delay).await;
+                                        retry_wait::sleep(delay).await;
                                         attempt += 1;
                                         continue;
                                     } else {
@@ -4052,7 +4061,7 @@ async fn dispatch_upstream(
                                             &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                             Some(&req_id),
                                         );
-                                        tokio::time::sleep(delay).await;
+                                        retry_wait::sleep(delay).await;
                                         attempt += 1;
                                         continue;
                                     } else {
@@ -4125,7 +4134,7 @@ async fn dispatch_upstream(
                                             ),
                                             Some(&req_id),
                                         );
-                                        tokio::time::sleep(delay).await;
+                                        retry_wait::sleep(delay).await;
                                         attempt += 1;
                                         continue;
                                     } else {
@@ -4154,7 +4163,7 @@ async fn dispatch_upstream(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
                                 );
-                                tokio::time::sleep(delay).await;
+                                retry_wait::sleep(delay).await;
                                 attempt += 1;
                                 continue;
                             } else {
@@ -4188,7 +4197,7 @@ async fn dispatch_upstream(
                                 &format!("Empty stream retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
                             );
-                            tokio::time::sleep(delay).await;
+                            retry_wait::sleep(delay).await;
                             attempt += 1;
                             continue;
                         } else {
@@ -4233,7 +4242,7 @@ async fn dispatch_upstream(
                                     ),
                                     Some(&req_id),
                                 );
-                                tokio::time::sleep(delay).await;
+                                retry_wait::sleep(delay).await;
                                 attempt += 1;
                                 continue;
                             } else {
@@ -4303,7 +4312,7 @@ async fn dispatch_upstream(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
                                 );
-                                tokio::time::sleep(delay).await;
+                                retry_wait::sleep(delay).await;
                                 attempt += 1;
                                 continue;
                             }
@@ -4327,7 +4336,7 @@ async fn dispatch_upstream(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
                                 );
-                                tokio::time::sleep(delay).await;
+                                retry_wait::sleep(delay).await;
                                 attempt += 1;
                                 continue;
                             }
@@ -4380,7 +4389,7 @@ async fn dispatch_upstream(
                                 ),
                                 Some(&req_id),
                             );
-                            tokio::time::sleep(delay).await;
+                            retry_wait::sleep(delay).await;
                             attempt += 1;
                             continue;
                         } else {
@@ -4455,7 +4464,7 @@ async fn dispatch_upstream(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
                             );
-                            tokio::time::sleep(delay).await;
+                            retry_wait::sleep(delay).await;
                             attempt += 1;
                             continue;
                         } else {
@@ -4501,7 +4510,7 @@ async fn dispatch_upstream(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
                             );
-                            tokio::time::sleep(delay).await;
+                            retry_wait::sleep(delay).await;
                             attempt += 1;
                             continue;
                         } else {
@@ -4566,7 +4575,7 @@ async fn dispatch_upstream(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
                             );
-                            tokio::time::sleep(delay).await;
+                            retry_wait::sleep(delay).await;
                             attempt += 1;
                             continue;
                         }
@@ -4596,7 +4605,7 @@ async fn dispatch_upstream(
                         &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                         Some(&req_id),
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_wait::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }
@@ -5454,6 +5463,13 @@ fn prompt_line(prompt: &str, default: &str) -> String {
 fn questionnaire() -> Preset {
     println!("\n=== souffle_proxy preset setup ===");
     let name = prompt_line("Preset name", "deepseek-sol");
+    let api_mode = loop {
+        let answer = prompt_line("API mode (chat_completions/responses/messages)", "chat_completions");
+        match responses::ApiMode::parse(Some(&Value::String(answer))) {
+            Ok(mode) => break mode,
+            Err(message) => println!("  {message}"),
+        }
+    };
     let model_raw = prompt_line(
         "Upstream model id(s), comma-separated for round-robin",
         "deepseek-sol",
@@ -5512,10 +5528,19 @@ fn questionnaire() -> Preset {
     };
 
     let inject_raw = inject_to_raw(&inject).unwrap_or_default();
+    let codex = loop {
+        let answer = prompt_line("Enable souffle-codex? Responses only; maximal folding; all local chats in selected Codex home (true/false)", "false");
+        match answer.as_str() {
+            "false" => break codex::config::CodexConfig::default(),
+            "true" if api_mode == responses::ApiMode::Responses => break codex::config::CodexConfig { enabled: true, ..Default::default() },
+            "true" => println!("  souffle-codex requires api_mode responses."),
+            _ => println!("  Enter exactly true or false."),
+        }
+    };
     let models_raw = models_to_raw(&models).unwrap_or_default();
     let preset = Preset {
         name,
-        api_mode: responses::ApiMode::ChatCompletions,
+        api_mode,
         models,
         models_raw,
         key_envs,
@@ -5532,93 +5557,149 @@ fn questionnaire() -> Preset {
         souffle_pout: false,
         extra_headers: HeaderOverrides::default(),
         session_filter: session_filter::SessionFilterConfig::default(),
+        codex,
     };
-    if let Err(e) = write_preset_to_config(&preset) {
-        eprintln!("[WARN] Could not write config.json: {e}");
-    } else {
-        println!(
-            "Saved preset '{}' to {}",
-            preset.name,
-            config_json_path().display()
-        );
+    match save_questionnaire_at(&preset, &config_json_path()) {
+        Ok((effective, warning)) => {
+            if let Some(warning) = warning { eprintln!("[WARN] Could not write config.json: {warning}"); }
+            else { println!("Saved preset '{}' to {}", preset.name, config_json_path().display()); }
+            effective
+        }
+        Err(ConfigWriteError::Rejected(codex::config::ConfigError::ModeConflict { .. })) => codex::console::fatal_conflict(false),
+        Err(error) => {
+            eprintln!("[FATAL] Refusing invalid/unpublished questionnaire config: {error}");
+            crate::process_exit::exit(1);
+        }
     }
-    preset
+}
+
+#[derive(Debug)]
+enum ConfigWriteError {
+    Rejected(codex::config::ConfigError),
+    /// Only staging/write/flush/replace I/O, after validating old/proposed bytes
+    /// and confirming that the original config has not changed.
+    PublicationIo { message: String, effective: Box<Preset> },
+}
+impl From<codex::config::ConfigError> for ConfigWriteError {
+    fn from(error: codex::config::ConfigError) -> Self { Self::Rejected(error) }
+}
+impl From<String> for ConfigWriteError {
+    fn from(error: String) -> Self { Self::Rejected(error.into()) }
+}
+impl From<&str> for ConfigWriteError {
+    fn from(error: &str) -> Self { error.to_owned().into() }
+}
+impl std::fmt::Display for ConfigWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(error) => write!(f, "{error}"),
+            Self::PublicationIo { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+fn save_questionnaire_at(preset: &Preset, path: &std::path::Path) -> Result<(Preset, Option<String>), ConfigWriteError> {
+    finish_questionnaire_save(write_preset_to_config_at(preset, path))
+}
+fn finish_questionnaire_save(result: Result<Preset, ConfigWriteError>) -> Result<(Preset, Option<String>), ConfigWriteError> {
+    match result {
+        Ok(effective) => Ok((effective, None)),
+        Err(ConfigWriteError::PublicationIo { message, effective }) if !effective.codex.enabled => Ok((*effective, Some(message))),
+        // Never start automatic recovery from an unpublished answer, and never
+        // reinterpret invalid/unreadable/concurrently changed config as I/O fallback.
+        Err(error) => Err(error),
+    }
+}
+fn unchanged_config(path: &std::path::Path, before: Option<&str>) -> Result<(), ConfigWriteError> {
+    match (before, std::fs::read_to_string(path)) {
+        (Some(before), Ok(current)) if before == current => Ok(()),
+        (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("config.json changed or became unreadable during questionnaire; refusing publication".into()),
+    }
 }
 
 /// Merge/insert a preset into config.json beside the exe, setting it as default.
-fn write_preset_to_config(preset: &Preset) -> Result<(), String> {
-    let path = config_json_path();
-    let mut root: Value = if path.is_file() {
-        let txt = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        // Never treat an unparsable operator file as empty: rebuilding it from {}
-        // would silently drop every preset the operator had configured.
-        serde_json::from_str(&txt)
-            .map_err(|e| format!("refusing to rewrite unparsable {}: {e}", path.display()))?
-    } else {
-        json!({})
+fn write_preset_to_config_at(preset: &Preset, path: &std::path::Path) -> Result<Preset, ConfigWriteError> {
+    write_preset_to_config_using(preset, path, |from, to| std::fs::rename(from, to))
+}
+fn write_preset_to_config_using(preset: &Preset, path: &std::path::Path, publish: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>) -> Result<Preset, ConfigWriteError> {
+    use codex::config::ConfigDocument;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => { parse_config_text(&text)?; Some(text) }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read config.json: {error}").into()),
     };
-    if !root.is_object() {
-        root = json!({});
+    let mut updates = BTreeMap::new();
+    updates.insert("name".into(), json!(preset.name).to_string());
+    updates.insert("model".into(), if preset.models.len() == 1 { json!(preset.models[0]) } else { json!(preset.models) }.to_string());
+    updates.insert("key_env".into(), if preset.key_envs.len() == 1 { json!(preset.key_envs[0]) } else { json!(preset.key_envs) }.to_string());
+    updates.insert("upstream_bases".into(), json!(preset.upstream_bases).to_string());
+    updates.insert("inject".into(), Value::Object(preset.inject.clone()).to_string());
+    if !preset.append_messages.is_empty() { updates.insert("append_messages".into(), json!(preset.append_messages).to_string()); }
+    if !preset.prepend_messages.is_empty() { updates.insert("prepend_messages".into(), json!(preset.prepend_messages).to_string()); }
+    // API and enable are prompted answers, including an explicit opt-out on re-save.
+    updates.insert("api_mode".into(), json!(preset.api_mode.as_str()).to_string());
+    updates.insert("souffle-codex".into(), preset.codex.enabled.to_string());
+    // Preserve UNPROMPTED feature controls (policy/keep/rotation/classic/transport).
+    // Adding a new preset serializes its explicit typed settings, never a personal path.
+    let old_fields = existing.as_ref().map(|text| ConfigDocument::parse(text.clone()))
+        .transpose().map_err(|e| e.to_string())?
+        .map(|doc| doc.presets()).transpose().map_err(|e| e.to_string())?
+        .unwrap_or_default().into_iter().find(|(name, _)| name == &preset.name).map(|(_, value)| value);
+    if old_fields.as_ref().and_then(|v| v.get("models")).is_some() {
+        if let Some(models) = updates.remove("model") { updates.insert("models".into(), models); }
     }
-    let obj = root.as_object_mut().unwrap();
-    obj.insert("default".to_string(), json!(preset.name));
-    let presets = obj.entry("presets").or_insert_with(|| json!({}));
-    if !presets.is_object() {
-        *presets = json!({});
+    if old_fields.is_none() {
+        let classic = match preset.session_filter {
+            session_filter::SessionFilterConfig::Off => Value::Bool(false),
+            session_filter::SessionFilterConfig::Strip => Value::Bool(true),
+            session_filter::SessionFilterConfig::Rotate { rotate_every } => json!({"mode":"rotate","rotate_every":rotate_every}),
+        };
+        if preset.session_filter.enabled() { updates.insert("session_filter".into(), classic.to_string()); }
+        if let Some(zstd) = preset.zstd { updates.insert("zstd".into(), zstd.to_string()); }
+        if let Some(http3) = preset.http3 { updates.insert("http3".into(), http3.to_string()); }
+        if preset.souffle_pout { updates.insert("souffle_pout".into(), "true".into()); }
+        if preset.degen_repeat { updates.insert("degen_repeat".into(), "true".into()); }
+        if preset.codex.enabled { updates.insert("souffle-codex".into(), "true".into()); }
+        if let Some(keep) = preset.codex.keep_turns { updates.insert("souffle-codex-keep-turns".into(), keep.to_string()); }
+        if preset.codex.rotate_after != 0 { updates.insert("souffle-codex-rotate-after".into(), preset.codex.rotate_after.to_string()); }
     }
-    // Seed from any existing entry so fields this questionnaire does not edit
-    // (zstd, http3, souffle_pout, degen_repeat, alias) survive a re-save.
-    let mut preset_obj = presets
-        .as_object()
-        .and_then(|m| m.get(&preset.name))
-        .cloned()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    preset_obj["name"] = json!(preset.name);
-    preset_obj
-        .as_object_mut()
-        .unwrap()
-        .entry("api_mode")
-        .or_insert_with(|| json!(preset.api_mode.as_str()));
-    preset_obj["model"] = if preset.models.len() == 1 {
-        json!(preset.models[0])
+    let output = if let Some(text) = &existing {
+        ConfigDocument::parse(text.clone()).map_err(|e| e.to_string())?.update_preset(&preset.name, &updates).map_err(|e| e.to_string())?
     } else {
-        json!(preset.models)
+        let fields: BTreeMap<_, Box<RawValue>> = updates.into_iter().map(|(key, value)| RawValue::from_string(value).map(|value| (key, value))).collect::<Result<_, _>>().map_err(|_| "serialize preset")?;
+        serde_json::to_string_pretty(&json!({"default":preset.name,"presets":{&preset.name:fields}})).map_err(|_| "serialize config")?
     };
-    preset_obj["key_env"] = if preset.key_envs.len() == 1 {
-        json!(preset.key_envs[0])
-    } else {
-        json!(preset.key_envs)
+    // Validate the complete proposed document and use its merged preset even on
+    // an allowed feature-off publication failure, preserving unprompted settings.
+    let (_, presets) = parse_config_text(&output)?;
+    let effective = presets.into_iter().find(|p| p.name == preset.name).ok_or("proposed preset missing")?;
+    unchanged_config(path, existing.as_deref())?;
+    if existing.as_deref() == Some(&output) { return Ok(effective); }
+    let tmp = path.with_extension(format!("json.{}.tmp", codex::random_id()?));
+    let publication_error = |message| {
+        unchanged_config(path, existing.as_deref())?;
+        Err(ConfigWriteError::PublicationIo { message, effective: Box::new(effective.clone()) })
     };
-    preset_obj["upstream_bases"] = json!(preset.upstream_bases);
-    preset_obj["inject"] = Value::Object(preset.inject.clone());
-    if !preset.append_messages.is_empty() {
-        preset_obj["append_messages"] = json!(preset.append_messages);
-    }
-    if !preset.prepend_messages.is_empty() {
-        preset_obj["prepend_messages"] = json!(preset.prepend_messages);
-    }
-    presets
-        .as_object_mut()
-        .unwrap()
-        .insert(preset.name.clone(), preset_obj);
-    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    // Atomic replace: a crash, panic=abort or full disk mid-write must never leave
-    // a truncated config.json behind - the next start would die parsing it.
-    let tmp = path.with_extension("json.tmp");
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(pretty.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })?;
-    Ok(())
+    let result = (|| {
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(error) => return publication_error(format!("create config staging: {error}")),
+        };
+        if let Err(error) = file.write_all(output.as_bytes()).and_then(|_| file.sync_all()) {
+            return publication_error(format!("write config staging: {error}"));
+        }
+        drop(file);
+        unchanged_config(path, existing.as_deref())?;
+        if let Err(error) = publish(&tmp, path) {
+            return publication_error(format!("publish config.json: {error}"));
+        }
+        // Read exact published bytes before serving or granting recovery authority.
+        unchanged_config(path, Some(&output))?;
+        Ok(effective.clone())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
 }
 
 /// Resolve which preset(s) to serve. Exits the process (non-zero) on
@@ -5629,8 +5710,11 @@ fn write_preset_to_config(preset: &Preset) -> Result<(), String> {
 fn resolve_presets() -> Vec<Preset> {
     let args = parse_args();
     let loaded = load_config_file().unwrap_or_else(|e| {
+        if matches!(e, codex::config::ConfigError::ModeConflict { .. }) {
+            codex::console::fatal_conflict(args.headless);
+        }
         eprintln!("[FATAL] {e}");
-        std::process::exit(1);
+        crate::process_exit::exit(1);
     });
     let (default, presets) = loaded.unwrap_or((None, Vec::new()));
     let is_tty = std::io::stdin().is_terminal();
@@ -5654,7 +5738,7 @@ fn resolve_presets() -> Vec<Preset> {
             "[FATAL] at most two presets (slots) are supported; got {}.",
             args.presets.len()
         );
-        std::process::exit(2);
+        crate::process_exit::exit(2);
     }
 
     // Explicit --preset(s) (with or without --headless): non-interactive select.
@@ -5664,7 +5748,7 @@ fn resolve_presets() -> Vec<Preset> {
             let p = pick(want).unwrap_or_else(|| {
                 eprintln!("[FATAL] preset '{want}' not found.");
                 print_preset_names(&presets, &default);
-                std::process::exit(2);
+                crate::process_exit::exit(2);
             });
             resolved.push(p);
         }
@@ -5674,7 +5758,7 @@ fn resolve_presets() -> Vec<Preset> {
     if args.headless {
         eprintln!("[FATAL] --headless requires --preset <name>.");
         print_preset_names(&presets, &default);
-        std::process::exit(2);
+        crate::process_exit::exit(2);
     }
     // No --preset flag:
     if presets.is_empty() {
@@ -5683,7 +5767,7 @@ fn resolve_presets() -> Vec<Preset> {
             return vec![questionnaire()];
         }
         eprintln!("[FATAL] No config.json and no TTY to create one. Run interactively once, or pass --preset.");
-        std::process::exit(2);
+        crate::process_exit::exit(2);
     }
     // config exists. Non-TTY -> use default silently.
     if !is_tty {
@@ -5725,10 +5809,20 @@ fn resolve_presets() -> Vec<Preset> {
 // equal the vendored v3 defaults. Rationale: soufflotheque lib, llm-inference/souffle-proxy-operator.md.
 
 // ---------------------------------------------------------------------------
+/// Keep fallible listener ownership and recovery lifetime in one startup seam.
+async fn bind_with_recovery<R,F,Fut>(host:&str,port:u16,start:F)->Result<(tokio::net::TcpListener,R),String>
+where F:FnOnce()->Fut,Fut:std::future::Future<Output=R> {
+    let addr:SocketAddr=format!("{host}:{port}").parse().map_err(|e|format!("[FATAL] Invalid listen address '{host}:{port}': {e}"))?;
+    let listener=tokio::net::TcpListener::bind(addr).await.map_err(|e|format!("[FATAL] Failed to bind to {addr}: {e}"))?;
+    // No recovery task/owned child exists on either startup failure path.
+    let recovery=start().await;
+    Ok((listener,recovery))
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 3)]
 async fn main() {
-    init_log_writer();
     let presets = resolve_presets();
+    init_log_writer();
     let stats = Arc::new(ProxyStats::new());
 
     let stripped_headers: HashSet<HeaderName> = [
@@ -5842,6 +5936,7 @@ async fn main() {
         }
     });
 
+    let recovery_enabled=state.slots.iter().any(|slot|slot.config.codex.enabled);
     let app = build_router(state);
 
     let cfg0 = &slot_configs[0];
@@ -6060,22 +6155,9 @@ async fn main() {
         None,
     );
 
-    let addr: SocketAddr = format!("{}:{}", cfg0.host, cfg0.port)
-        .parse()
-        .unwrap_or_else(|e| {
-            eprintln!(
-                "[FATAL] Invalid listen address '{}:{}': {}",
-                cfg0.host, cfg0.port, e
-            );
-            std::process::exit(1);
-        });
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("[FATAL] Failed to bind to {}: {}", addr, e);
-            std::process::exit(1);
-        });
+    let (listener,recovery)=bind_with_recovery(&cfg0.host,cfg0.port,||async {
+        if recovery_enabled {codex::recovery_service::Service::discover_and_start().await}else{None}
+    }).await.unwrap_or_else(|error|{eprintln!("{error}");crate::process_exit::exit(1)});
 
     // TCP_NODELAY on every accepted connection. axum 0.8 does NOT set it
     // (axum #2521; Serve::tcp_nodelay existed in 0.7.6 and was removed in 0.8),
@@ -6111,9 +6193,15 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    tokio::spawn(async move {
+    let signal_tx=shutdown_tx.clone();
+    let signal_task=tokio::spawn(async move {
         wait_for_signal.await;
-        let _ = shutdown_tx.send(true);
+        let _ = signal_tx.send(true);
+    });
+    let mut recovery_rx=shutdown_rx.clone();
+    let recovery_shutdown=tokio::spawn(async move {
+        let _=recovery_rx.wait_for(|&stopping|stopping).await;
+        if let Some(recovery)=recovery {recovery.shutdown().await;}
     });
 
     let mut rx1 = shutdown_rx.clone();
@@ -6135,6 +6223,12 @@ async fn main() {
         eprintln!("[FATAL] Server error: {}", e);
     }
 
+    // Server failure also stops recovery. Await its seals/owned child cleanup;
+    // dropping the Tokio runtime is not a graceful recovery shutdown.
+    let _=shutdown_tx.send(true);
+    let _=recovery_shutdown.await;
+    signal_task.abort();
+
     // Let the log writer drain before the process exits (the writer thread is a
     // daemon; pending lines flush within microseconds of the last send).
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -6142,6 +6236,21 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn supervisor_failed_listener_startup_cannot_start_recovery() {
+        let calls=std::sync::atomic::AtomicUsize::new(0);
+        let occupied=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port=occupied.local_addr().unwrap().port();
+        let result=super::bind_with_recovery("127.0.0.1",port,||async{calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}).await;
+        assert!(result.unwrap_err().contains("Failed to bind to"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0,"occupied listener must fail before even constructing recovery");
+        let result=super::bind_with_recovery("authored-invalid-address",port,||async{calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}).await;
+        assert!(result.unwrap_err().contains("Invalid listen address"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
+        let (listener,value)=super::bind_with_recovery("127.0.0.1",0,||async{calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);"owned recovery"}).await.unwrap();
+        assert_eq!(value,"owned recovery");assert_ne!(listener.local_addr().unwrap().port(),0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
+    }
     use super::*;
     use tower::ServiceExt;
 
@@ -6963,6 +7072,7 @@ mod tests {
             http3_enabled: false,
             extra_headers,
             session_filter: session_filter_config,
+            codex: codex::config::CodexConfig::default(),
         });
         let client = UpstreamClient::H2(
             H2Client::new(
@@ -7724,6 +7834,238 @@ mod tests {
             p.models,
             vec!["deepseek-sol".to_string(), "souffle-pro".to_string()]
         );
+    }
+
+    #[test]
+    fn codex_corrections_prompted_answers_replace_existing_controls() {
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").expect("task scratch required")).join(format!("codex-questionnaire-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        for (old_mode, old_enabled, mode, enabled) in [
+            ("responses", true, "responses", false),
+            ("responses", false, "responses", true),
+            ("chat_completions", false, "responses", true),
+            ("responses", true, "chat_completions", false),
+            ("responses", true, "messages", false),
+            ("messages", false, "chat_completions", false),
+        ] {
+            let original = format!(r#"{{"opaque":1e9999,"opaque":-0,"default":"a","presets":{{"a":{{"name":"a","api_mode":"{old_mode}","model":"authored","key_env":"AUTHORED_UNUSED_KEY","upstream_bases":["https://authored.invalid/v1"],"inject":{{}},"souffle-codex":{old_enabled},"souffle-codex-fold-policy":"maximal","souffle-codex-keep-turns":100,"souffle-codex-rotate-after":7,"zstd":true,"http3":true,"x":1.00,"x":123456789012345678901234567890}}}}}}"#);
+            std::fs::write(&path, &original).unwrap();
+            // These are exactly the answered fields; unprompted controls retain their file values.
+            let answers = Preset::from_value("a", &json!({"api_mode":mode,"model":"authored","key_env":"AUTHORED_UNUSED_KEY","upstream_bases":["https://authored.invalid/v1"],"inject":{},"souffle-codex":enabled})).unwrap();
+            let (served, warning) = save_questionnaire_at(&answers, &path).unwrap();
+            assert!(warning.is_none());
+            assert_eq!(served.api_mode.as_str(), mode);
+            assert_eq!(served.codex.enabled, enabled);
+            let (_, actual) = load_config_at(&path).unwrap().unwrap();
+            let actual = &actual[0];
+            assert_eq!(actual.codex.enabled, enabled, "explicit questionnaire enable answer must apply to an existing preset");
+            assert_eq!(actual.api_mode.as_str(), mode, "explicit questionnaire API answer must apply");
+            assert_eq!(actual.codex.rotate_after, 7);
+            assert_eq!(actual.codex.keep_turns, Some(100));
+            assert_eq!(actual.zstd, Some(true));
+            assert_eq!(actual.http3, Some(true));
+            let expected = original.replace(&format!("\"api_mode\":\"{old_mode}\""), &format!("\"api_mode\":\"{mode}\""))
+                .replace(&format!("\"souffle-codex\":{old_enabled}"), &format!("\"souffle-codex\":{enabled}"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "only answered fields may change");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_corrections_publication_io_can_serve_only_valid_feature_off() {
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").expect("task scratch required")).join(format!("codex-publication-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        // Missing publication directory is a real staging I/O failure, not malformed input.
+        let path = dir.join("unavailable-directory/config.json");
+        let off = Preset::from_value("a", &json!({"api_mode":"responses","model":"authored","upstream_bases":["https://authored.invalid/v1"]})).unwrap();
+        let result = save_questionnaire_at(&off, &path);
+        assert!(result.is_ok(), "genuine publication I/O must allow a validated feature-off in-memory preset: {result:?}");
+        let (effective, warning) = result.unwrap();
+        assert!(!effective.codex.enabled);
+        assert!(warning.unwrap().contains("staging"));
+        assert!(!path.exists());
+        let mut on = off.clone();
+        on.codex.enabled = true;
+        assert!(save_questionnaire_at(&on, &path).is_err(), "recovery cannot acquire authority from an unpersisted enable answer");
+        let invalid_path = dir.join("config.json");
+        std::fs::write(&invalid_path, b"[]").unwrap();
+        assert!(save_questionnaire_at(&off, &invalid_path).is_err(), "invalid config is never a publication fallback");
+        assert_eq!(std::fs::read(&invalid_path).unwrap(), b"[]");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_corrections_rejections_never_become_publication_fallbacks() {
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").expect("task scratch required")).join(format!("codex-rejection-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let off = Preset::from_value("a", &json!({"model":"authored","upstream_bases":["https://authored.invalid/v1"]})).unwrap();
+        let original = r#"{"presets":{"a":{"model":"authored","upstream_bases":["https://authored.invalid/v1"]}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let changed = original.replace("authored\"", "changed\"");
+        for concurrent in [&changed, "[]"] {
+            std::fs::write(&path, original).unwrap();
+            let mut reached_publication = false;
+            let result = write_preset_to_config_using(&off, &path, |staged, target| {
+                assert!(staged.is_file(), "must reach the actual staging/publication boundary");
+                reached_publication = true;
+                std::fs::write(target, concurrent).unwrap();
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            });
+            assert!(reached_publication);
+            assert!(matches!(finish_questionnaire_save(result), Err(ConfigWriteError::Rejected(_))), "concurrent valid OR invalid config plus publication I/O cannot serve stale answers");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), *concurrent);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::write(&path, &changed).unwrap();
+        let mut invalid = off.clone();
+        invalid.models.clear();
+        assert!(matches!(save_questionnaire_at(&invalid, &path), Err(ConfigWriteError::Rejected(_))), "invalid proposed config cannot fall back");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(save_questionnaire_at(&off, &path), Err(ConfigWriteError::Rejected(_))), "unreadable config is not absent or a publication failure");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "rejections must not stage files");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_corrections_replace_io_serves_merged_optout_but_not_enabled() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").expect("task scratch required")).join(format!("codex-replace-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let original = r#"{"opaque":1e9999,"opaque":-0,"presets":{"a":{"api_mode":"responses","model":"authored","upstream_bases":["https://authored.invalid/v1"],"souffle-codex":true,"souffle-codex-rotate-after":7,"http3":true}}}"#;
+        std::fs::write(&path, original).unwrap();
+        // Own read handle denies replacement of only this authored config fixture.
+        let guard = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let mut answers = Preset::from_value("a", &json!({"api_mode":"responses","model":"changed","upstream_bases":["https://authored.invalid/v1"]})).unwrap();
+        let (effective, warning) = save_questionnaire_at(&answers, &path).unwrap();
+        assert!(!effective.codex.enabled);
+        assert_eq!(effective.models, ["changed"]);
+        assert_eq!(effective.codex.rotate_after, 7);
+        assert_eq!(effective.http3, Some(true));
+        assert!(warning.unwrap().starts_with("publish config.json:"));
+        answers.codex.enabled = true;
+        assert!(matches!(save_questionnaire_at(&answers, &path), Err(ConfigWriteError::PublicationIo { .. })), "unpublished enabled proposal must not serve");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "failed staging must be cleaned");
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_corrections_questionnaire_conflict_retains_banner_authority() {
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").expect("task scratch required")).join(format!("codex-prompt-conflict-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let original = r#"{"presets":{"a":{"api_mode":"responses","model":"authored","upstream_bases":["https://authored.invalid/v1"],"session_filter":{"mode":"rotate","rotate_every":88}}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let on = Preset::from_value("a", &json!({"api_mode":"responses","model":"authored","upstream_bases":["https://authored.invalid/v1"],"souffle-codex":true})).unwrap();
+        assert!(matches!(save_questionnaire_at(&on, &path), Err(ConfigWriteError::Rejected(codex::config::ConfigError::ModeConflict { preset })) if preset == "a"), "unprompted classic setting must survive, with typed overlap for exact banner handling");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_corrections_nonstring_default_keeps_legacy_first_preset_fallback() {
+        for default in ["null", "false", "0", "[]", "{}", "1e9999"] {
+            let text = format!(r#"{{"default":{default},"presets":{{"z":{{"model":"z","upstream_bases":["https://authored.invalid/v1"]}},"a":{{"model":"a","upstream_bases":["https://authored.invalid/v1"]}}}}}}"#);
+            let parsed = parse_config_text(&text);
+            assert!(parsed.is_ok(), "a non-string optional default must not reject a valid legacy config: {default}");
+            let (default, presets) = parsed.unwrap();
+            assert_eq!(default, None);
+            assert_eq!(presets[0].name, "a", "non-TTY resolution uses this first sorted preset");
+        }
+        let duplicate = r#"{"default":null,"default":"a","presets":{"a":{"model":"a","upstream_bases":["https://authored.invalid/v1"]}}}"#;
+        assert!(parse_config_text(duplicate).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn codex_writer_preserves_controls_unknown_bytes_and_validates_all_presets() {
+        let dir = std::env::temp_dir().join(format!("souffle-codex-writer-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let original = r#"{"opaque":1e9999,"opaque":-0,"default":"a","presets":{"a":{"name":"a","api_mode":"responses","models":"authored","key_env":"AUTHORED_UNUSED_KEY","upstream_bases":["https://authored.invalid/v1"],"inject":{},"souffle-codex":true,"souffle-codex-fold-policy":"maximal","souffle-codex-keep-turns":100,"souffle-codex-rotate-after":0,"x":1.00,"x":123456789012345678901234567890}, "b" : { "model":"classic", "session_filter":{"mode":"rotate"},"upstream_bases":["https://authored.invalid/v1"] }}}"#;
+        std::fs::write(&path, original).unwrap();
+        let (_, mut presets) = parse_config_text(original).unwrap();
+        let preset = presets.iter_mut().find(|p| p.name == "a").unwrap();
+        write_preset_to_config_at(preset, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "unchanged save must be byte-identical");
+        preset.models = vec!["changed".into()];
+        write_preset_to_config_at(preset, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original.replace("\"models\":\"authored\"", "\"models\":\"changed\""));
+        let invalid = original.replace("\"model\":\"classic\"", "\"model\":null");
+        std::fs::write(&path, &invalid).unwrap();
+        assert!(write_preset_to_config_at(preset, &path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "rejected save must not stage files");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_retry_configuration_keeps_default_and_honors_above_fifteen() {
+        assert_eq!(resolve_max_retry(None), 15);
+        for invalid in ["0", "-1", "abc", "1.5", " 20", "999999999999999999999999999999999999999"] {
+            assert_eq!(resolve_max_retry(Some(invalid)), 15);
+        }
+        for count in [1, 15, 16, 20, 101, usize::MAX] {
+            assert_eq!(resolve_max_retry(Some(&count.to_string())), count);
+        }
+    }
+
+    #[test]
+    fn codex_parser_reports_unselected_conflicts_before_secret_or_path_work() {
+        let text = r#"{"default":"a","presets":{"a":{"model":"m","upstream_bases":["https://authored.invalid/v1"]},"z":{"model":"m","api_mode":"responses","upstream_bases":["https://authored.invalid/v1"],"session_filter":true,"souffle-codex":true,"key_env":"NEVER_READ_THIS_AUTHORED_KEY"}}}"#;
+        let error = parse_config_text(text).unwrap_err();
+        assert_eq!(error, codex::config::ConfigError::ModeConflict { preset: "z".into() });
+        for mode in ["messages", "chat_completions"] {
+            let value = json!({"model":"m","api_mode":mode,"upstream_bases":["https://authored.invalid/v1"],"souffle-codex":true});
+            let error = Preset::from_value("typed-api", &value).unwrap_err();
+            assert!(error.contains("typed-api") && error.contains("responses"));
+        }
+    }
+
+    #[test]
+    fn codex_writer_refuses_invalid_container_without_repair() {
+        let dir = std::env::temp_dir().join(format!("souffle-codex-writer-{}", codex::random_id().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let original = b"[]";
+        std::fs::write(&path, original).unwrap();
+        let preset = Preset::from_value("authored", &json!({"model":"authored","upstream_bases":["https://x.invalid/v1"]})).unwrap();
+        let result = write_preset_to_config_at(&preset, &path);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err(), "invalid existing root must not be repaired");
+        assert_eq!(after, original);
+    }
+
+    #[test]
+    fn preset_codex_schema_red_contract() {
+        let base = json!({"api_mode":"responses","model":"m","upstream_bases":["https://x.invalid/v1"]});
+        for invalid in [json!(null), json!(1), json!("true"), json!({}), json!([])] {
+            let mut value = base.clone();
+            value["souffle-codex"] = invalid;
+            assert!(Preset::from_value("codex-types", &value).is_err(), "nonboolean souffle-codex must be rejected");
+        }
+    }
+
+    #[test]
+    fn preset_codex_overlap_red_contract() {
+        for classic in [json!(true), json!({"mode":"rotate"})] {
+            let value = json!({"api_mode":"responses","model":"m","upstream_bases":["https://x.invalid/v1"],"session_filter":classic,"souffle-codex":true});
+            assert!(Preset::from_value("codex-overlap", &value).is_err(), "same-preset overlap must be fatal");
+        }
+    }
+
+    #[test]
+    fn preset_codex_policy_red_contract() {
+        let value = json!({"api_mode":"responses","model":"m","upstream_bases":["https://x.invalid/v1"],"souffle-codex":true,"souffle-codex-fold-policy":"windowed"});
+        assert!(Preset::from_value("codex-policy", &value).is_err(), "windowed must not be exposed");
     }
 
     #[test]

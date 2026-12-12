@@ -17,6 +17,28 @@ pub struct UpstreamSendError {
     pub conn_id: Option<u64>,
 }
 
+fn controlled_submission(
+    actual_base: &str,
+    expected_base: Option<&str>,
+    allowance: Option<&mut crate::codex::controller::Allowance>,
+    conn_id: u64,
+) -> Result<(), UpstreamSendError> {
+    if expected_base.is_some_and(|expected| expected != actual_base) {
+        return Err(UpstreamSendError { error: UpstreamError::TargetChanged { actual_base: actual_base.to_owned() }, conn_id: Some(conn_id) });
+    }
+    if let Some(allowance) = allowance {
+        allowance.submitted().map_err(|_| UpstreamSendError { error: UpstreamError::SubmissionAllowanceExhausted, conn_id: Some(conn_id) })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn controlled_submission_for_test(actual: &str, expected: Option<&str>, allowance: &mut crate::codex::controller::Allowance) -> Result<(), UpstreamSendError> {
+    controlled_submission(actual, expected, Some(allowance), 1)
+}
+
+mod h3_submission;
+
 use bytes::{Buf, Bytes};
 use futures_util::Stream;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -36,6 +58,9 @@ pub enum UpstreamError {
     /// identical request fails the same way on a fresh connection.
     HeaderTooBig { actual_size: u64, max_size: u64 },
     Timeout,
+    /// Controlled Codex path re-plans against the actual connected base before submission.
+    TargetChanged { actual_base: String },
+    SubmissionAllowanceExhausted,
     Other(String),
 }
 
@@ -65,6 +90,8 @@ impl std::fmt::Display for UpstreamError {
                 "HeaderTooBig: request header block is {actual_size} bytes (peer max {max_size})"
             ),
             UpstreamError::Timeout => write!(f, "Upstream timeout"),
+            UpstreamError::TargetChanged { .. } => write!(f, "Connected upstream target changed before submission"),
+            UpstreamError::SubmissionAllowanceExhausted => write!(f, "Request submission allowance exhausted"),
             UpstreamError::Other(s) => write!(f, "Upstream error: {s}"),
         }
     }
@@ -130,7 +157,7 @@ impl UpstreamError {
             Self::H2Protocol(_) | Self::H3Protocol(_) => true,
             Self::H2StreamReset { .. } | Self::H3StreamReset { .. } => false,
             Self::HeaderTooBig { .. } => false,
-            Self::Other(_) => false,
+            Self::Other(_) | Self::TargetChanged { .. } | Self::SubmissionAllowanceExhausted => false,
         }
     }
 }
@@ -295,7 +322,7 @@ enum BodyStreamInner {
         last_goaway: Arc<AtomicI64>,
     },
     H3 {
-        stream: Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        stream: Box<h3::client::RequestStream<h3_submission::Bidi<h3_quinn::BidiStream<Bytes>>, Bytes>>,
         last_goaway: Arc<AtomicI64>,
     },
     #[cfg(test)]
@@ -320,7 +347,7 @@ impl BodyStream {
     }
 
     pub fn new_h3(
-        stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        stream: h3::client::RequestStream<h3_submission::Bidi<h3_quinn::BidiStream<Bytes>>, Bytes>,
         last_goaway: Arc<AtomicI64>,
         conn_id: u64,
     ) -> Self {
@@ -336,7 +363,7 @@ impl BodyStream {
     }
 
     #[cfg(test)]
-    fn from_test_chunks(chunks: Vec<Bytes>) -> Self {
+    pub(crate) fn from_test_chunks(chunks: Vec<Bytes>) -> Self {
         Self {
             inner: BodyStreamInner::Test(
                 chunks.into_iter().map(Ok).collect::<Vec<_>>().into_iter(),
@@ -568,6 +595,7 @@ impl tokio::io::AsyncWrite for UpstreamStream {
 #[derive(Clone)]
 struct ActiveConn {
     id: u64,
+    target_base: String,
     handle: h2::client::SendRequest<Bytes>,
     last_goaway: Arc<AtomicI64>,
     /// Set by the connection's keepalive task when a PING went unanswered past
@@ -599,7 +627,7 @@ impl Target {
         self.host.trim_start_matches('[').trim_end_matches(']')
     }
 
-    fn parse(upstream_url: &str) -> Result<Self, UpstreamError> {
+    pub(crate) fn parse(upstream_url: &str) -> Result<Self, UpstreamError> {
         let uri: http::Uri = upstream_url
             .parse()
             .map_err(|e: http::uri::InvalidUri| UpstreamError::Other(e.to_string()))?;
@@ -859,6 +887,7 @@ impl H2Client {
 
         Ok(ActiveConn {
             id: next_conn_id(),
+            target_base: target.base_url.clone(),
             handle: send_req,
             last_goaway,
             wedge_flag,
@@ -964,6 +993,15 @@ impl H2Client {
         &self,
         req: http::Request<Bytes>,
     ) -> Result<UpstreamResponse, UpstreamSendError> {
+        self.send_stream_inner(req, None, None).await
+    }
+
+    async fn send_stream_inner(
+        &self,
+        req: http::Request<Bytes>,
+        allowance: Option<&mut crate::codex::controller::Allowance>,
+        expected_base: Option<&str>,
+    ) -> Result<UpstreamResponse, UpstreamSendError> {
         let (parts, body) = req.into_parts();
 
         let mut conn = self
@@ -998,6 +1036,7 @@ impl H2Client {
         };
 
         let conn_id = conn.id;
+        controlled_submission(&conn.target_base, expected_base, allowance, conn_id)?;
         let is_empty = body.is_empty();
         let (resp_fut, mut send_stream) = ready_handle
             .send_request(http::Request::from_parts(parts, ()), is_empty)
@@ -1058,7 +1097,8 @@ impl H2Client {
 #[derive(Clone)]
 struct ActiveH3Conn {
     id: u64,
-    send_req: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    target_base: String,
+    send_req: h3::client::SendRequest<h3_submission::OpenStreams, Bytes>,
     quinn_conn: quinn::Connection,
     last_goaway: Arc<AtomicI64>,
     driver_abort: Arc<tokio::task::AbortHandle>,
@@ -1324,7 +1364,7 @@ impl H3Client {
         })?;
 
         let quinn_conn_handle = connection.clone();
-        let quinn_conn = h3_quinn::Connection::new(connection);
+        let quinn_conn = h3_submission::Connection(h3_quinn::Connection::new(connection));
         let mut client_builder = h3::client::builder();
         client_builder.send_grease(false);
 
@@ -1362,6 +1402,7 @@ impl H3Client {
 
         Ok(ActiveH3Conn {
             id: next_conn_id(),
+            target_base: target.base_url.clone(),
             send_req,
             quinn_conn: quinn_conn_handle,
             last_goaway,
@@ -1430,6 +1471,15 @@ impl H3Client {
         &self,
         req: http::Request<Bytes>,
     ) -> Result<UpstreamResponse, UpstreamSendError> {
+        self.send_stream_inner(req, None, None).await
+    }
+
+    async fn send_stream_inner(
+        &self,
+        req: http::Request<Bytes>,
+        mut allowance: Option<&mut crate::codex::controller::Allowance>,
+        expected_base: Option<&str>,
+    ) -> Result<UpstreamResponse, UpstreamSendError> {
         let (parts, body) = req.into_parts();
         let mut conn = self
             .get_connection()
@@ -1440,16 +1490,29 @@ impl H3Client {
             })?;
         let mut send_req = conn.send_req.clone();
 
+        // The controlled path charges the real send_request boundary, never a
+        // connection readiness probe. Its next physical retry belongs to the
+        // outer controller so credentials/history/aliases are rebuilt coherently.
+        controlled_submission(&conn.target_base, expected_base, None, conn.id)?;
+
         // h3::client::SendRequest::send_request(Request<()>) takes Request by value and
         // has no poll_ready(), so parts.clone() is required to allow retrying on a fresh
         // connection if the pooled QUIC connection died while idle.
-        let mut stream = match send_req
-            .send_request(http::Request::from_parts(parts.clone(), ()))
-            .await
-        {
+        let submission = if allowance.is_some() {
+            let reservation=h3_submission::Reservation::new(allowance.as_deref_mut()).map_err(|_| UpstreamSendError {
+                error:UpstreamError::SubmissionAllowanceExhausted,conn_id:Some(conn.id),
+            })?;
+            let outcome=reservation.scope(send_req.send_request(http::Request::from_parts(parts.clone(), ()))).await;
+            drop(reservation); // Refund only a positively known-unsent handoff.
+            outcome
+        } else { send_req.send_request(http::Request::from_parts(parts.clone(), ())).await };
+        let mut stream = match submission {
             Ok(s) => s,
             Err(e) => {
                 let first_err = UpstreamError::from(e);
+                if allowance.is_some() {
+                    return Err(UpstreamSendError { error: first_err, conn_id: Some(conn.id) });
+                }
                 // Only a dying connection is worth a second attempt. A permanent
                 // request fault (HeaderTooBig, local protocol violation) would
                 // fail identically on a fresh connection and its real error must
@@ -1571,6 +1634,27 @@ impl UpstreamClient {
         match self {
             Self::H2(c) => c.send_stream(req).await,
             Self::H3(c) => c.send_stream(req).await,
+        }
+    }
+
+    /// Connect without submitting a model request. Re-plan if a pooled target
+    /// changes again before send; do not alias one account/base and submit another.
+    pub(crate) async fn controlled_target(&self) -> Result<String, UpstreamError> {
+        match self {
+            Self::H2(c) => c.get_or_connect().await.map(|conn| conn.target_base),
+            Self::H3(c) => c.get_connection().await.map(|conn| conn.target_base),
+        }
+    }
+
+    pub(crate) async fn send_controlled(
+        &self,
+        req: http::Request<Bytes>,
+        allowance: &mut crate::codex::controller::Allowance,
+        expected_base: &str,
+    ) -> Result<UpstreamResponse, UpstreamSendError> {
+        match self {
+            Self::H2(c) => c.send_stream_inner(req, Some(allowance), Some(expected_base)).await,
+            Self::H3(c) => c.send_stream_inner(req, Some(allowance), Some(expected_base)).await,
         }
     }
 

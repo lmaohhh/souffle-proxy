@@ -1,0 +1,261 @@
+Souffle Proxy: retained third-party terms and source provenance
+==============================================================
+
+Souffle Proxy is GPL-3.0-only; the complete product license is LICENSE.
+Retained third-party terms below are not removed by the product license.
+This is an independent, modified Rust adaptation, not an official Nayumi
+build, a clean-room implementation, runtime parity proof or legal clearance.
+
+Prominent modification notices
+-----------------------------
+Modified for Souffle Proxy on 2026-11-29 and 2026-11-30: classic stripping
+was adapted to raw-preserving Rust body/header/query handling and bounded,
+request-stable rotation. Only the upstream blacklist, normalization and
+protected-subtree behavior was adapted; upstream rotation was not used.
+These dates are recorded by the classic implementation commits.
+
+Modified for Souffle Proxy on 2026-12-12: selected Hybrid 1.2.1 behavior was
+adapted to native Rust and Responses Create admission, maximal-only folding
+(keep-turns 100 is inert), volatile caches/aliases, rotate-after 0 by default,
+at most five reactive rotations inside the configured total physical-send
+allowance N (default 15; positive values above 15 supported), and local waits
+that ignore Retry-After. No automatic provider compact/summary fallback,
+metrics subsystem, disk logs or original EXE/full helper runtime is bundled.
+
+The new observer/protocol adaptation retains source eligibility, ancestry,
+permissions, preparation and continuation instructions, with bounded native
+SQLite/RAM export, uncertain-send barriers and owned app-server lifetime.
+The capsule and OS-election design replaces upstream plaintext/retained
+ledgers with one static Zstd21 current checkpoint and tiny replacing Zstd10
+current receipts. Completed state is cleaned, not archived; cleanup plus
+restart loses completed-event dedupe/rate/chain history. These are intentional
+Souffle changes, not performance, privacy or exactly-once guarantees.
+
+Further modified for Souffle Proxy on 2026-12-12: recovery uses the separately
+installed native Codex app-server through owned stdio, trusting the local OS
+account and operator-selected installation. Restrictive lifetime home/ancestry
+deny-write/delete pins and the former full execution-volume-root launch ACL
+predicate are not required. Compatible path/type/reparse checks, private-store
+ACLs/atomicity, home election, owned-child cleanup and unknown-send reservations
+remain. These checks are not continuous home/image binding or hostile-local-user
+isolation. No Codex client fork, embedded runtime, VM or broker is bundled.
+
+Classic session filtering: distinct source pin
+---------------------------------------------
+Upstream: Nayumi.DEV, XingChi Session Filter / Codex Session Filter
+Commit: e0670259fc9682ac69d506b447f7aad00f0346c9
+Original server.js SHA-256:
+c594bf1d03b5c8542c48cca1e1164d81a70d467dff1ca39e7f0ad5d955334331
+Source: https://raw.githubusercontent.com/nayumiDEV/Codex-Session-Filter/e0670259fc9682ac69d506b447f7aad00f0346c9/server.js
+Retained README credit: MIT © [Nayumi.DEV](https://nayumi.dev)
+Credit source: https://raw.githubusercontent.com/nayumiDEV/Codex-Session-Filter/e0670259fc9682ac69d506b447f7aad00f0346c9/README.md
+That pin's package declares author Nayumi.DEV and license MIT. The adapted
+server.js lines 14-153 map to src/session_filter.rs's blacklist,
+normalization and protected subtree handling. Its 81-name behavior remains
+separate from Hybrid folding/aliases. Souffle's logical-request rotation
+(default 88, retries share a reservation) is not attributed to the original
+per-occurrence rotation implementation. Full retained MIT terms follow below.
+
+Selected Hybrid 1.2.1: immutable inspection identity
+--------------------------------------------------
+Upstream: Nayumi.DEV, Codex Session Filter
+Commit: 8ffd8d675dbab442bde46096a8ed9627f4bbacd8
+Public tree: 6f3a9c49968405aeaddf9a3def231c5d1369e529
+README: https://raw.githubusercontent.com/nayumiDEV/Codex-Session-Filter/8ffd8d675dbab442bde46096a8ed9627f4bbacd8/README.md
+Retained README credit: MIT © [Nayumi.DEV](https://nayumi.dev)
+README original bytes SHA-256:
+1945501e6c7d8f657fa65d5ee60e10c60fa51e23a0b322cded5137424e8006f2
+
+Inspected Windows x64 artifact: 37,764,500 bytes
+Git blob: 82cce2743f53c8d0ded6de7df41aef4e12853ee1
+SHA-256: 3b5b1ddacf0a45981e294fe51e0e3e9b6f88de10c3d8b8f1a79bbb40304341c3
+Artifact: https://raw.githubusercontent.com/nayumiDEV/Codex-Session-Filter/8ffd8d675dbab442bde46096a8ed9627f4bbacd8/dist/Codex-Session-Filter-win-amd64.exe
+The artifact identity is recorded by the pinned asset receipt, not a new
+binary execution or a claim about today's upstream release.
+
+Static extraction manifest: extraction-manifest.json, 27 text assets
+Manifest SHA-256:
+c0b36adaee4c1ce5474d119d0475d4e7743e49f6fe06ae243fe95b87bce37bb1
+Embedded package.json declares license MIT; original bytes SHA-256:
+152b939c58fe8fe5d398d328d119f68bc997d47233d4ff35451dd4f5dbbce24e
+The manifest and all 27 extracts match the preserved text evidence:
+text pack evidence-hybrid-1.2.1.zip SHA-256
+c2dac77c94cb9f10449a9ce01c9757740ccbeb59d073fa64050855c5bbd3c27e;
+pack manifest hybrid-1.2.1-manifest.json SHA-256
+5aa0bc5a6edd83975b2edbe044ccab222abd1f107626b302673317816786826e.
+These identify inspection evidence, not runtime dependencies or a source
+bundle that recipients must execute. This is source-derived static recovery
+from the Windows payload, not publisher application/test/build-source delivery
+or certification of other platforms.
+The archived complete pinned tree contains binaries, README, checksums and
+images, not application/test/build source or a separate LICENSE/LICENSE.md.
+The extraction inventory has no standalone license text. These are facts
+about that pinned tree/inventory only; no remote publication refresh is
+asserted. This does not license every bundled runtime or dependency as MIT.
+
+Retained MIT attribution and complete standard terms
+---------------------------------------------------
+The two pinned READMEs display the credit retained above, without a copyright
+year. The following combines that exact displayed attribution with the full
+standard MIT permission, condition and disclaimer. It is not represented as
+an upstream LICENSE file recovered from either pin. The standard body is
+preserved in the archived SPDX MIT text (the template's blank copyright line
+is not published as a Nayumi notice or filled with an invented name/year).
+Body source recorded by the inspection receipts:
+https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt
+If the release owner obtains additional pin-attached terms, preserve them
+verbatim and reconcile the affected component mapping before shipment.
+
+MIT License
+
+MIT © Nayumi.DEV
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Component provenance: selected Hybrid 1.2.1
+-----------------------------------------
+All upstream filenames/ranges in this section refer to the selected 8ffd8d6
+full commit above and hash-verified extracted original text, not old Hybrid
+1.1.0 line numbers. Product paths identify the adapted material, not a claim
+that every line of a Rust module is copied or behaviorally identical.
+
+1. safe-fold.js:9-266
+   SHA-256: 6b7bc2afaed0d1f8b756b3cc1f328465f1885e3f667a6e8729d474b8b32e8188
+   src/codex/history.rs: transaction grouping, native/media/worker guards,
+   archive text, maximal selection and volatile prefix-cache behavior.
+
+2. native-compaction.js:13-21,95-102
+   SHA-256: c9a7291e79da71739d59839f2c5088f453575e6d6e197007bda2fe58a2296f32
+   src/codex/identity.rs stable JSON/hash helpers and src/codex/history.rs
+   reusable-history scope. This narrow helper provenance applies even though
+   automatic provider compaction, compact cache and summary generation are
+   NOT ported.
+
+3. history-metrics.js:3-12 (used by safe-fold.js:216,229,252-253)
+   SHA-256: 2ff4598ad17bcade9f85a22a1e674f21a0354724ac672b126e4fdff0eea44d27
+   src/codex/history.rs private structural no-progress predicate only.
+   The source metrics/progress API, counters, dashboard, headers and
+   persistence are NOT ported; there is no history-metrics subsystem.
+
+4. session-recovery.js:7-107
+   SHA-256: eb2d28dd755631fe06bb44b71b79cc036287f463263345a442954965b7f37dc1
+   src/codex/identity.rs: seed selection, supported carriers, preparation
+   counting, coordinated aliases and reactive epoch coalescing. State is
+   volatile, not the upstream disk-backed alias store.
+
+5. server.js:530-617,936-941,962-994,1135-1179,1403-1405
+   SHA-256: ef9c5444e59bed3f88dded5fb83a29f54beb713877d3a220f7131cb937ecb9ea
+   src/codex/controller.rs structured permanent/limit classifier and
+   src/codex/preflight.rs safe complete-event SSE prelude decisions; joined
+   HTTP response/failure handling in src/codex/runtime.rs, src/main.rs and
+   src/responses.rs, including sticky stream errors and buffered HTTP 200
+   failed/incomplete/error outcomes. Souffle adds shared physical-send accounting,
+   raw prefix/overflow ownership; it does not adopt independent retry pools,
+   upstream delay policy or automatic compact fallback.
+
+6. codex-error-monitor.js:9-30,98-149
+   SHA-256: 7bdfcb597ceda05b3d882842a48249d35245dca3737e019d8daed18b3759340e
+   src/codex/observer.rs: exact encrypted-output trigger, read-only source
+   queries, current MAX(id) baseline and incident debounce. Native SQLite,
+   RAM cursors and in-memory temporary work replace Python subprocesses,
+   alert files and persisted monitor state.
+
+7. codex-recovery-controller.py:151-190,231-371,406-462,488-641
+   SHA-256: d36959fce33e62eea70820485500170852bb20685c314e45d3394cbfb3b79e7d
+   src/codex/observer.rs eligibility/ancestry/permission/source checks;
+   src/codex/protocol.rs settings/reconciliation gates; src/codex/claims.rs
+   current live coalescing/rate rules; joined recovery_driver.rs and
+   recovery_service.rs. Upstream durable policy/action/terminal history
+   is NOT adopted.
+
+8. codex-recovery-checkpoint.py:26-34,42-101,134-354,404-509
+   SHA-256: 178fc76b6e3461ce4b5ff1b8c8d40e21752affefa3209fa2e8f2847de8d8879c
+   src/codex/observer.rs bounded display export, redaction/truncation
+   markers and checkpoint prose. Export is directly in RAM; Souffle
+   src/codex/capsule.rs persistence/codec and coordination.rs OS ownership
+   are separate designs, not copies of upstream plaintext checkpoint files.
+
+9. codex-recovery-start.py:85-141,145-333
+   SHA-256: 2a535c2c57cd4e1886f2bfc7a97a0868c789b0a11ef7022f7074dce48b5f1088
+   src/codex/protocol.rs native settings/initialize/thread-start/preflight
+   and reservation behavior, including verbatim preparation prompt prose
+   in start_preflight. The recovery driver seals current-state barriers
+   before side-effecting calls; it executes no recovered Python.
+
+10. codex-recovery-runner.py:92-234
+   SHA-256: 8d299c2ee902be5326918a781adeda4ca224b278eb2ee2df56b2a073bf7ca39e
+   src/codex/protocol.rs destination settings verification, continuation
+   reservations and verbatim continuation prompt prose in start_continuation;
+   recovery_driver.rs/recovery_service.rs join current-state reconciliation.
+   Copied prompts receive the same retained attribution and terms as code.
+   No upstream heartbeat/status/history file mechanism is shipped.
+
+Research-only, not additional shipped components: upstream discovery,
+lifecycle, helper extraction/services, unified JSON/settings/statistics,
+retention, filesystem locks and legacy migration mechanisms were inspected
+as contrasts. Souffle rejects those mechanisms in favor of native paths,
+OS election and current-state-only recovery. Full upstream helper/runtime
+files need not be bundled to retain credit for the mapped adapted material.
+
+Historical declarations, not selected-pin permission by inference
+----------------------------------------------------------------
+Hybrid 1.1.0 at 2288c38114fd463137c1530335942193054a6a0f (and earlier
+f7b62499b2654973990159b79560ab3fbe051893) supplied intermediate MIT-labelled
+research. They are not the selected 1.2.1 hashes, line coordinates or defaults.
+At 5a2fc46d71c53e83933358d7cb992bd5b71c399d the archived README says
+GPL-3.0 © Nayumi.DEV and LICENSE.md contains GPLv3. This historical label is
+not rewritten as MIT, a claim that today's upstream is GPL, or a conclusion
+that later MIT declarations are invalid. It does not establish -only versus
+-or-later. The FSF copyright in GPL text belongs to the license document,
+not a newly identified copyright owner of Nayumi code. No shipped component
+is attributed here to that GPL-labelled revision; any actual reuse from it
+must preserve its own applicable notices/terms and modification notice.
+
+Distribution and final binding: still pending
+--------------------------------------------
+Retain LICENSE and this notice with source/binary distributions. Supply
+matching Corresponding Source, including required build/control scripts,
+through the applicable GPLv3 route selected by the release owner. A generic
+repository URL or successful release compile is not a final artifact/source
+binding. See README.md, "Build, verification and release evidence".
+
+PENDING_FINAL_ARTIFACT_BINDING: no final accepted executable/source/control
+bundle is identified by this notice. Before distribution the release receipt
+must replace pending fields with verified values for the actual variant:
+- final artifact filename, byte length and SHA-256;
+- exact source commit/tree, dirty/untracked scope and source-bundle SHA-256;
+- target, default/retry-400 feature set, lockfile hash, compiler/SDK/LLVM
+  versions and effective native CPU/fat-LTO/codegen/panic flags;
+- build/control/authored fixture recipes and hashes, actual PGO phase,
+  input/profile/merge/profile-use records where used, and recipient-accessible
+  matching Corresponding Source location and selected GPLv3 delivery route;
+- LICENSE/notice inclusion, locked target/feature dependency notice inventory,
+  exact-hash acceptance receipts, compatibility limits and pending soak status.
+Do not fill these fields with this documentation commit or upstream artifact
+hash: neither identifies a final Souffle executable. Required reproducible
+source/control inputs are distinct from an optional bit-for-bit build claim.
+Keep secrets, private sessions, recovered EXEs/full helpers, raw runtime
+streams and transient logs/profiles out of source bundles; the release owner
+must identify and supply any actual required PGO build inputs separately.
+
+This is a mapped provenance notice, not a complete dependency-license audit.
+Dependency terms must follow the actual Cargo.lock, target and feature set
+(including bundled SQLite) and any other distributed material. Installed
+Codex is an external dependency, not relicensed or bundled by this notice.
+Unresolved pin-attached notice contradictions, if found, remain release
+questions; no malware, authorship-chain, trademark, safety or legal-compliance
+certification is asserted. Native app-server/provider compatibility, fresh
+PGO and uninterrupted continuity require their own evidence.

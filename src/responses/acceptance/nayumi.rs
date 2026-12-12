@@ -11,7 +11,7 @@ fn configure_filter(state: &mut Arc<AppState>, value: Value) {
     slot.session_filter = crate::session_filter::SessionFilter::new(config.session_filter);
 }
 
-async fn native_fixture(
+pub(super) async fn native_fixture(
     http3: bool,
     reply: Reply,
 ) -> (Arc<AppState>, Arc<Mutex<Vec<Captured>>>, Option<H3Fixture>) {
@@ -29,7 +29,7 @@ async fn native_fixture(
     }
 }
 
-fn ok_reply() -> Reply {
+pub(super) fn ok_reply() -> Reply {
     Reply {
         status: 200,
         headers: vec![("content-type", "application/json")],

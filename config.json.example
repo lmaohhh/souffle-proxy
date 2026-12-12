@@ -51,6 +51,18 @@
         "reasoning": { "effort": "max", "summary": "detailed" }
       }
     },
+    "codex-example": {
+      "api_mode": "responses",
+      "model": "your-provider-model-id",
+      "key_env": "SOUFFLE_API_KEY",
+      "upstream_bases": ["https://api.example.com/v1"],
+      "inject": {},
+      "session_filter": false,
+      "souffle-codex": true,
+      "souffle-codex-fold-policy": "maximal",
+      "souffle-codex-keep-turns": 100,
+      "souffle-codex-rotate-after": 0
+    },
     "glm-5.3-flash": {
       "name": "glm-5.3-flash",
       "model": "z-ai/glm-5.3-flash",

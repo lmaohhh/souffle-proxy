@@ -1,0 +1,364 @@
+//! Complete-event, precommit inspection. All received raw chunks are restored
+//! for final forwarding; an HTTP fragment is never mistaken for an SSE event.
+use super::controller::{limit_kind, LimitKind};
+use crate::upstream::BodyStream;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use serde_json::Value;
+use std::time::Duration;
+
+pub(crate) const PREFIX_CAP: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, PrefixLimit, TimedOut }
+
+#[derive(Default)]
+pub(crate) struct Inspector { pending: Vec<u8>, decision: Option<Decision>, ordinary_error: bool, ordinary_closed: bool }
+impl Inspector {
+    pub(crate) fn feed(&mut self, bytes: &[u8], cap: usize) -> Option<Decision> {
+        if self.decision.is_some() { return self.decision; }
+        self.pending.extend_from_slice(bytes);
+        loop {
+            // Exact selected grammar: \r?\n\r?\n, including mixed endings.
+            let next=self.pending.iter().enumerate().find_map(|(pos,byte)| {
+                if *byte!=b'\n' { return None; }
+                if self.pending.get(pos+1)==Some(&b'\n') { Some((pos,2)) }
+                else if self.pending.get(pos+1)==Some(&b'\r') && self.pending.get(pos+2)==Some(&b'\n') { Some((pos,3)) }
+                else { None }
+            });
+            let Some((pos,len)) = next else { break; };
+            let frame: Vec<_> = self.pending.drain(..pos+len).collect();
+            match frame_decision(&frame,&mut self.ordinary_closed) {
+                Some(Decision::ErrorOnly) if self.ordinary_closed => {
+                    self.decision=Some(Decision::Continue);
+                    return self.decision;
+                }
+                Some(Decision::ErrorOnly) => self.ordinary_error = true,
+                Some(decision) => {
+                    // Once an ordinary error starts EOF inspection, a later
+                    // different failure is not a proven error-only envelope.
+                    self.decision = Some(if self.ordinary_error { Decision::Continue } else { decision });
+                    return self.decision;
+                }
+                None if self.ordinary_error && self.ordinary_closed => {
+                    self.decision=Some(Decision::Continue);
+                    return self.decision;
+                }
+                None => {}
+            }
+        }
+        if self.pending.len() >= cap { self.decision = Some(Decision::PrefixLimit); }
+        self.decision
+    }
+    fn finish(&self) -> Decision {
+        // A complete frame is not a complete body. EOF is necessary: a later
+        // substantive/unknown/malformed event must still be able to close replay.
+        if self.pending.is_empty() && self.ordinary_error && !self.ordinary_closed && self.decision.is_none() { return Decision::ErrorOnly; }
+        Decision::Continue
+    }
+}
+
+/// Only the explicit SSE error grammar with a known error-descriptor shape is
+/// eligible for ordinary status retry. Unknown fields/types never become safe
+/// merely because they contain an error key. No error-code allow/deny list here.
+fn ordinary_error(event: &Value, direct_error: bool) -> Option<()> {
+    let fields = event.as_object()?;
+    if !direct_error && fields.get("type").and_then(Value::as_str) != Some("error") { return None; }
+    let descriptor = if let Some(error) = fields.get("error") {
+        if fields.keys().any(|key| !matches!(key.as_str(), "type" | "error"))
+            || fields.get("type").is_some_and(|typ| typ.as_str() != Some("error"))
+        { return None; }
+        error.as_object()?
+    } else { fields };
+    if descriptor.keys().any(|key| !matches!(key.as_str(), "type" | "code" | "message" | "param"))
+        || descriptor.values().any(|value| !value.is_null() && !value.is_string())
+        || !["code", "message"].iter().any(|key| descriptor.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+    { return None; }
+    Some(())
+}
+
+fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
+    let Ok(text) = std::str::from_utf8(frame) else { return Some(Decision::Continue); };
+    let mut data = String::new();
+    let mut direct_error = false;
+    let mut named_event = None;
+    for line in text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)) {
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() { data.push('\n'); }
+            data.push_str(value.trim_start());
+        }
+        if line.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("event:")) {
+            let name = line[6..].trim();
+            named_event = Some(name);
+            if name.eq_ignore_ascii_case("error") { direct_error = true; }
+        }
+    }
+    if data.is_empty() { return None; }
+    let Ok(event) = serde_json::from_str::<Value>(&data) else { return Some(Decision::Continue); };
+    let kind = if direct_error {
+        limit_kind(&serde_json::json!({"error": event.get("error").unwrap_or(&event)}))
+    } else { limit_kind(&event) };
+    if let Some(kind) = kind { return Some(Decision::Retry(kind)); }
+    // Existing reactive source grammar is unchanged. The new ordinary-error
+    // permission additionally requires a recognized SSE event name (or the
+    // default message event), not an unknown named carrier with error-like data.
+    if named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message")
+        && ordinary_error(&event, direct_error).is_some()
+    { return Some(Decision::ErrorOnly); }
+    let typ = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let empty_text = |v: &Value| v.get("type").and_then(Value::as_str) == Some("output_text")
+        && v.get("text").is_none_or(|t| t.is_null() || t == "" || t == false || t == 0);
+    let empty_message = event.get("item").is_some_and(|item| {
+        item.get("type").and_then(Value::as_str)==Some("message")
+        && item.get("role").and_then(Value::as_str)==Some("assistant")
+        && item.get("content").and_then(Value::as_array).is_some_and(|parts| parts.iter().all(empty_text))
+        && item.get("tool_calls").and_then(Value::as_array).is_none_or(|calls| calls.is_empty())
+    });
+    let safe = matches!(typ,"response.created"|"response.in_progress"|"response.queued")
+        || (matches!(typ,"response.output_item.added"|"response.output_item.done") && empty_message)
+        || (typ=="response.content_part.added" && event.get("part").is_some_and(empty_text));
+    // An unfamiliar carrier must not inherit ordinary-error EOF permission
+    // from its JSON payload type. Preserve the preexisting reactive grammar:
+    // remember this distinction until an ordinary error is seen, without
+    // changing how a later selected request/session limit is classified.
+    if safe && named_event.is_some_and(|name| !name.is_empty() && name!="message" && name!=typ) {
+        *ordinary_closed=true;
+    }
+    (!safe).then_some(Decision::Continue)
+}
+
+pub(crate) async fn peek_stream(upstream: &mut BodyStream, max_body: usize, timeout: Duration) -> Decision {
+    let cap = PREFIX_CAP.min(max_body);
+    let mut inspector = Inspector::default();
+    let mut buffered: Vec<Bytes> = Vec::new();
+    let mut size = 0usize;
+    let outcome = loop {
+        match tokio::time::timeout(timeout, upstream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let room = cap.saturating_sub(size);
+                size = size.saturating_add(chunk.len());
+                let inspect = chunk.len().min(room);
+                let decision = inspector.feed(&chunk[..inspect], cap);
+                buffered.push(chunk);
+                if let Some(decision) = decision { break decision; }
+                if size >= cap { break Decision::PrefixLimit; }
+            }
+            Ok(Some(Err(error))) => { upstream.prepend_buffered(buffered, Some(error)); return Decision::Continue; }
+            Ok(None) => break inspector.finish(),
+            Err(_) => break Decision::TimedOut,
+        }
+    };
+    upstream.prepend_buffered(buffered, None);
+    outcome
+}
+
+pub(crate) struct BufferedInspection {
+    pub(crate) value: Option<Value>,
+    pub(crate) complete: bool,
+    pub(crate) timed_out: bool,
+}
+
+pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout: Duration) -> BufferedInspection {
+    let mut chunks = Vec::new();
+    let mut inspection = Vec::new();
+    let deadline=tokio::time::Instant::now()+timeout;
+    let mut complete=false;
+    let mut timed_out=false;
+    loop {
+        match tokio::time::timeout_at(deadline,upstream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let remaining=cap.saturating_sub(inspection.len());
+                let over=chunk.len()>remaining;
+                inspection.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                chunks.push(chunk);
+                if over { break; }
+            }
+            Ok(Some(Err(error))) => {
+                upstream.prepend_buffered(chunks,Some(error));
+                return BufferedInspection { value: None, complete:false, timed_out:false };
+            }
+            Ok(None) => { complete=true; break; }
+            Err(_) => { timed_out=true; break; }
+        }
+    }
+    let value=complete.then(|| serde_json::from_slice(&inspection).ok()).flatten();
+    upstream.prepend_buffered(chunks,None);
+    BufferedInspection { value,complete,timed_out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_line_endings_match_source_at_every_split() {
+        for ending in ["\n\n","\r\n\r\n","\n\r\n","\r\n\n"] {
+            let frame=format!("data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"session_expired\"}}}}}}{ending}");
+            for split in 0..=frame.len() {
+                let mut inspector=Inspector::default();
+                let decision=inspector.feed(&frame.as_bytes()[..split],1024).or_else(|| inspector.feed(&frame.as_bytes()[split..],1024));
+                assert_eq!(decision,Some(Decision::Retry(LimitKind::Session)),"{ending:?} split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn complete_events_distinguish_safe_prelude_from_visible_output_before_limit() {
+        let safe = b"data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"session_expired\"}}}\n\n";
+        let mut inspector = Inspector::default();
+        assert_eq!(inspector.feed(safe,1024),Some(Decision::Retry(LimitKind::Session)));
+        let visible = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"session_expired\"}}}\n\n";
+        assert_eq!(Inspector::default().feed(visible,1024),Some(Decision::Continue));
+    }
+    #[test]
+    fn empty_message_prelude_and_fragmented_crlf_error_match_coalesced() {
+        let frames = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\r\n\r\nevent: error\r\ndata: {\"code\":\"invalid_session\"}\r\n\r\n";
+        let mut inspector=Inspector::default();
+        let mut decision=None;
+        for byte in frames { decision=inspector.feed(&[*byte],1024).or(decision); }
+        assert_eq!(decision,Some(Decision::Retry(LimitKind::Session)));
+    }
+    #[test]
+    fn split_boundaries_unknown_frames_and_native_payloads_close_replay() {
+        let error=b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"session_expired\"}}}\r\n\r\n";
+        for split in 0..=error.len() {
+            let mut inspector=Inspector::default();
+            let first=inspector.feed(&error[..split],1024);
+            let decision=first.or_else(|| inspector.feed(&error[split..],1024));
+            assert_eq!(decision,Some(Decision::Retry(LimitKind::Session)),"split={split}");
+        }
+        for prefix in [
+            "data: not-json\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"x\"}\n\n",
+            "data: {\"type\":\"unknown.provider.event\"}\n\n",
+        ] {
+            let mut inspector=Inspector::default();
+            assert_eq!(inspector.feed(prefix.as_bytes(),1024),Some(Decision::Continue));
+            assert_eq!(inspector.feed(error,1024),Some(Decision::Continue));
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_error_only_requires_eof_at_every_split_and_exact_raw_restoration() {
+        for frame in [
+            "event: error\r\ndata: {\"code\":\"rate_limit_exceeded\"}\r\n\r\n",
+            "data: {\"type\":\"error\",\"code\":\"upstream_error\",\"message\":\"authored\",\"param\":null}\n\n",
+            "event: error\ndata: {\"code\":\"authored_arbitrary_provider_code\"}\n\n",
+            "event: error\ndata: {\"error\":{\"type\":\"server_error\",\"message\":\"authored\"}}\n\n",
+        ] {
+            for split in 0..=frame.len() {
+                let mut inspector = Inspector::default();
+                assert_eq!(inspector.feed(&frame.as_bytes()[..split], 1024), None);
+                assert_eq!(inspector.feed(&frame.as_bytes()[split..], 1024), None, "complete frame cannot prove EOF");
+                assert_eq!(inspector.finish(), Decision::ErrorOnly);
+                let chunks = vec![Bytes::copy_from_slice(&frame.as_bytes()[..split]), Bytes::copy_from_slice(&frame.as_bytes()[split..])];
+                let mut body = BodyStream::from_test_chunks(chunks);
+                assert_eq!(peek_stream(&mut body, 1024, Duration::from_secs(1)).await, Decision::ErrorOnly);
+                let mut wire = Vec::new();
+                while let Some(chunk) = body.next().await { wire.extend_from_slice(&chunk.unwrap()); }
+                assert_eq!(wire, frame.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_error_tail_and_unknown_shapes_never_gain_status_retry() {
+        let error = b"event: error\ndata: {\"code\":\"rate_limit_exceeded\"}\n\n";
+        for tail in [
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"authored\"}\n\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"authored\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n",
+            "data: {\"type\":\"future.provider.event\"}\n\n",
+            "data: not-json\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n",
+        ] {
+            let wire = [error.as_slice(), tail.as_bytes()].concat();
+            for split in 0..=wire.len() {
+                let mut inspector = Inspector::default();
+                let decision = inspector.feed(&wire[..split], 1024).or_else(|| inspector.feed(&wire[split..], 1024));
+                assert_eq!(decision, Some(Decision::Continue), "tail={tail} split={split}");
+            }
+        }
+        for unknown in [
+            "data: {\"type\":\"future.provider.event\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
+            "data: {\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
+            "event: future.provider.event\ndata: {\"type\":\"error\",\"code\":\"upstream_error\"}\n\n",
+            "event: error\ndata: {\"type\":\"future.provider.event\",\"error\":{\"code\":\"upstream_error\"}}\n\n",
+            "event: error\ndata: {}\n\n",
+            "event: error\ndata: {\"code\":17}\n\n",
+            "event: error\ndata: {\"code\":\"rate_limit_exceeded\",\"output\":[\"substantive\"]}\n\n",
+            "event: error\ndata: {\"error\":{\"code\":\"rate_limit_exceeded\"},\"output\":[\"substantive\"]}\n\n",
+        ] {
+            assert_eq!(Inspector::default().feed(unknown.as_bytes(), 1024), Some(Decision::Continue), "unknown={unknown}");
+        }
+        for suffix in ["data: {", "data: not-complete\n"] {
+            let mut inspector = Inspector::default();
+            assert_eq!(inspector.feed(error, 1024), None);
+            assert_eq!(inspector.feed(suffix.as_bytes(), 1024), None);
+            assert_eq!(inspector.finish(), Decision::Continue, "incomplete trailing frame");
+        }
+    }
+
+    #[test]
+    fn unfamiliar_named_prelude_closes_ordinary_proof_without_altering_reactive_source_grammar() {
+        let error="event: error\ndata: {\"code\":\"upstream_error\"}\n\n";
+        let limit="event: error\ndata: {\"code\":\"session_expired\"}\n\n";
+        for payload in [
+            r#"{"type":"response.created"}"#,
+            r#"{"type":"response.in_progress"}"#,
+            r#"{"type":"response.queued"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[]}}"#,
+            r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#,
+        ] {
+            for name in ["future.provider.event","response.completed"] {
+                let unfamiliar=format!("event: {name}\ndata: {payload}\n\n");
+                for wire in [format!("{error}{unfamiliar}"),format!("{unfamiliar}{error}")] {
+                    for split in 0..=wire.len() {
+                        let mut inspector=Inspector::default();
+                        let decision=inspector.feed(&wire.as_bytes()[..split],4096)
+                            .or_else(||inspector.feed(&wire.as_bytes()[split..],4096));
+                        assert_eq!(decision,Some(Decision::Continue),"unfamiliar named carrier cannot authorize ordinary replay split={split} wire={wire}");
+                        assert_eq!(inspector.finish(),Decision::Continue);
+                    }
+                }
+                let reactive=format!("{unfamiliar}{limit}");
+                assert_eq!(Inspector::default().feed(reactive.as_bytes(),4096),Some(Decision::Retry(LimitKind::Session)),"preexisting reactive classification remains unchanged");
+            }
+            let typ=serde_json::from_str::<Value>(payload).unwrap()["type"].as_str().unwrap().to_owned();
+            for name in ["", "message",typ.as_str()] {
+                let recognized=format!("event: {name}\ndata: {payload}\n\n");
+                for wire in [format!("{error}{recognized}"),format!("{recognized}{error}")] {
+                    let mut inspector=Inspector::default();
+                    assert_eq!(inspector.feed(wire.as_bytes(),4096),None);
+                    assert_eq!(inspector.finish(),Decision::ErrorOnly,"recognized prelude remains eligible only at EOF");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_exact_cap_requires_eof_and_overflow_is_restored() {
+        let source=Bytes::from_static(br#"{"error":{"code":"session_expired"}}"#);
+        let mut body=BodyStream::from_test_chunks(vec![source.clone()]);
+        let result=peek_buffered(&mut body,source.len(),Duration::from_secs(1)).await;
+        assert!(result.complete && !result.timed_out);
+        assert_eq!(limit_kind(result.value.as_ref().unwrap()),Some(LimitKind::Session));
+        assert_eq!(body.next().await.unwrap().unwrap(),source);
+        let mut body=BodyStream::from_test_chunks(vec![source.clone(),Bytes::from_static(b"x")]);
+        let result=peek_buffered(&mut body,source.len(),Duration::from_secs(1)).await;
+        assert!(!result.complete && result.value.is_none());
+        assert_eq!(body.next().await.unwrap().unwrap(),source);
+        assert_eq!(body.next().await.unwrap().unwrap(),Bytes::from_static(b"x"));
+    }
+
+    #[tokio::test]
+    async fn final_forwarding_keeps_prefix_overflow_and_remainder_identical() {
+        let chunks=vec![Bytes::from_static(b"data: {}\n\n"),Bytes::from(vec![b'x';32]),Bytes::from_static(b"remainder")];
+        let mut body=BodyStream::from_test_chunks(chunks.clone());
+        let _=peek_stream(&mut body,8,Duration::from_secs(1)).await;
+        let mut got=Vec::new();
+        while let Some(chunk)=body.next().await { got.extend_from_slice(&chunk.unwrap()); }
+        assert_eq!(got,chunks.concat());
+    }
+}

@@ -9,3 +9,14 @@ tests/
 TEST_*.md
 # Local agent progress notes are not product documentation.
 /PROGRESS-*.md
+# Private local checks/trainers are not the public product payload.
+__pycache__/
+*.py[cod]
+/scripts/test_*.py
+/scripts/run_authored_pgo.py
+/scripts/prepare_codex_pgo.py
+/scripts/run_codex_finish_checks.py
+/scripts/run_legacy_artifact_checks.py
+/scripts/collect_dependency_notices.py
+/scripts/verify_codex_transfer.py
+/scripts/pgo_scope.py
