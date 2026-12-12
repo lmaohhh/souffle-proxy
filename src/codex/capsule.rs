@@ -636,7 +636,10 @@ fn is_stage(s: &str) -> bool {
 }
 fn json_hash(v: &Value) -> Result<String, String> {
     validate_value(v, CHECKPOINT_DECODED, 0)?;
-    let mut writer = BoundedDigest::new(CHECKPOINT_DECODED);
+    serialized_hash(v, CHECKPOINT_DECODED)
+}
+fn serialized_hash(v: &impl Serialize, limit: usize) -> Result<String, String> {
+    let mut writer = BoundedDigest::new(limit);
     serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
     Ok(writer.finish())
 }
@@ -646,12 +649,24 @@ struct BoundedDigest {
     digest: ring::digest::Context,
     written: usize,
     limit: usize,
+    buffer: [u8; 4096],
+    buffered: usize,
 }
 impl BoundedDigest {
     fn new(limit: usize) -> Self {
-        Self { digest: ring::digest::Context::new(&ring::digest::SHA256), written: 0, limit }
+        Self {
+            digest: ring::digest::Context::new(&ring::digest::SHA256), written: 0, limit,
+            buffer: [0; 4096], buffered: 0,
+        }
     }
-    fn finish(self) -> String {
+    fn drain(&mut self) {
+        if self.buffered != 0 {
+            self.digest.update(&self.buffer[..self.buffered]);
+            self.buffered = 0;
+        }
+    }
+    fn finish(mut self) -> String {
+        self.drain();
         let digest = self.digest.finish();
         let mut out = String::with_capacity(64);
         for byte in digest.as_ref() {
@@ -666,11 +681,20 @@ impl Write for BoundedDigest {
         let next = self.written.checked_add(bytes.len())
             .filter(|n| *n <= self.limit)
             .ok_or_else(|| std::io::Error::other("decoded capsule limit"))?;
-        self.digest.update(bytes);
+        // Serde emits punctuation/escapes as tiny writes. Coalesce them in a
+        // fixed stack buffer; large slices still go directly to SHA256.
+        if bytes.len() >= self.buffer.len() {
+            self.drain();
+            self.digest.update(bytes);
+        } else {
+            if bytes.len() > self.buffer.len() - self.buffered { self.drain(); }
+            self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+            self.buffered += bytes.len();
+        }
         self.written = next;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> { self.drain(); Ok(()) }
 }
 // Stop oversized/deeply nested authored or restored JSON before serde recurses or
 // hashing grows an unbounded temporary. Serialized-byte cap remains independent.
@@ -868,6 +892,35 @@ mod tests {
         let mut writer = BoundedVec { bytes: Vec::new(), limit: CHECKPOINT_DECODED };
         serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
         Ok(super::super::digest(&writer.bytes))
+    }
+
+    #[test]
+    fn streamed_hash_aborts_without_partial_digest() {
+        struct LateError;
+        impl Serialize for LateError {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("authored prefix")?;
+                Err(serde::ser::Error::custom("authored late error"))
+            }
+        }
+        assert_eq!(serialized_hash(&LateError, 1024).unwrap_err(), "capsule hash serialization limit");
+        let mut writer = BoundedDigest::new(4);
+        writer.write_all(b"1234").unwrap();
+        assert!(writer.write_all(b"5").is_err());
+        assert_eq!(writer.written, 4);
+        writer.flush().unwrap();
+        assert_eq!(writer.finish(), super::super::digest(b"1234"));
+        let mut writer = BoundedDigest::new(usize::MAX);
+        writer.written = usize::MAX;
+        assert!(writer.write_all(b"1").is_err(), "checked_add must refuse overflow");
+        for length in [4095, 4096, 4097, 8193] {
+            let bytes = vec![b'x'; length];
+            let mut writer = BoundedDigest::new(length);
+            for chunk in bytes.chunks(7) { writer.write_all(chunk).unwrap(); }
+            assert_eq!(writer.finish(), super::super::digest(&bytes));
+        }
     }
 
     #[test]
