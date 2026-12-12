@@ -494,4 +494,54 @@ mod tests {
         for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
     }
 
+
+    // In-memory H2 only: exercise real BodyStream Pending/EOF behavior without
+    // sockets, ambient homes, provider traffic, or transport test overrides.
+    async fn pending_h2_body(chunks: Vec<Bytes>) -> (BodyStream, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (_, mut respond) = connection.accept().await.unwrap().unwrap();
+            let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+            for chunk in chunks { send.send_data(chunk, false).unwrap(); }
+            // Keep polling the H2 connection so headers/data actually progress.
+            tokio::select! {
+                _ = finished => {},
+                request = connection.accept() => panic!("unexpected authored H2 request: {}", request.is_some()),
+            }
+            send.send_trailers(http::HeaderMap::new()).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move { let _ = connection.await; });
+        let (response, _) = client.send_request(http::Request::new(()), true).unwrap();
+        let response = response.await.unwrap();
+        drop(client);
+        let body = BodyStream::new(response.into_body(), std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1)), 0);
+        (body, finish, driver)
+    }
+
+    #[tokio::test]
+    async fn timeout_never_proves_error_only_or_loses_received_chunks() {
+        let chunks = vec![Bytes::from_static(b"event: error\ndata: {\"code\":\"upstream_error\"}\n\n")];
+        let (mut body, finish, driver) = pending_h2_body(chunks.clone()).await;
+        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_millis(10)).await, Decision::TimedOut);
+        finish.send(()).unwrap();
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(body.next().await.is_none());
+        drop(body);
+        driver.await.unwrap();
+
+        let chunks = vec![Bytes::from_static(b"{\"error\":"), Bytes::from_static(b"{\"code\":\"session_expired\"}}")];
+        let (mut body, finish, driver) = pending_h2_body(chunks.clone()).await;
+        let result = peek_buffered(&mut body, 1024, Duration::from_millis(10)).await;
+        assert!(!result.complete && result.timed_out && result.value.is_none());
+        finish.send(()).unwrap();
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(body.next().await.is_none());
+        drop(body);
+        driver.await.unwrap();
+    }
+
 }
