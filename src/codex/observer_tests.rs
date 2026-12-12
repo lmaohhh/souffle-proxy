@@ -68,6 +68,72 @@ fn turn(db: &Connection, thread: &str, turn: &str, status: &str, ordinal: i64, s
 }
 
 #[test]
+fn poll_idle_seen_defers_clone_and_expires_only_on_success() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("retained:turn".into(), Seen {
+        count: 7, alerted: true, last_alert: 0, last_seen: WEEK_MS,
+    });
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 1, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let retained = m.seen.get_key_value("retained:turn").unwrap().0.as_ptr();
+    assert!(m.poll_at(WEEK_MS + 1).unwrap().is_empty());
+    assert!(!m.seen.contains_key("expired:turn"));
+    assert_eq!(m.seen["retained:turn"].count, 7);
+    assert_eq!(m.seen.get_key_value("retained:turn").unwrap().0.as_ptr(), retained,
+        "idle success must retain the existing key allocation, not clone the debounce map");
+}
+
+#[test]
+fn poll_failed_late_row_preserves_seen_and_cursor() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 3, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let before_cursor = m.cursor;
+    let before_identity = m.identity.clone();
+    let before_key = m.seen.keys().next().unwrap().as_ptr();
+    f.log("source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    f.log(&"x".repeat(102), Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    assert_eq!(m.poll_at(WEEK_MS + 1).unwrap_err().0, "incident_ids_too_large");
+    assert_eq!(m.cursor, before_cursor);
+    assert_eq!(m.identity, before_identity);
+    assert_eq!(m.seen.len(), 1);
+    assert_eq!(m.seen["expired:turn"].count, 3);
+    assert_eq!(m.seen.keys().next().unwrap().as_ptr(), before_key);
+    f.logs.execute("DELETE FROM logs WHERE id=2", []).unwrap();
+    let incidents = m.poll_at(WEEK_MS + 1).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].occurrences, 1, "failed batch must not increment new keys");
+    assert!(!m.seen.contains_key("expired:turn"));
+}
+
+#[test]
+fn poll_capacity_error_rolls_back_prior_rows_and_expiry_boundary() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    for n in 0..SEEN_LIMIT {
+        m.seen.insert(format!("source-{n}:turn"), Seen {
+            count: 1, alerted: true, last_alert: 0, last_seen: 0,
+        });
+    }
+    f.log("source-0", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    f.log("new-source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    assert_eq!(m.poll_at(WEEK_MS).unwrap_err().0, "observer_capacity");
+    assert_eq!(m.cursor, Some(0));
+    assert_eq!(m.seen.len(), SEEN_LIMIT);
+    assert_eq!(m.seen["source-0:turn"].count, 1);
+    let incidents = m.poll_at(WEEK_MS + 1).unwrap();
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(m.seen.len(), 2);
+}
+
+#[test]
 fn source_eligibility_tracks_latest_goals_active_descendants_and_policy() {
     let f = Fixture::new();
     let (state, history, goals) = f.sources();

@@ -280,12 +280,9 @@ impl Monitor {
         } else {
             self.cursor.unwrap_or(0)
         };
-        let mut seen = if replaced {
-            BTreeMap::new()
-        } else {
-            self.seen.clone()
-        };
-        seen.retain(|_, v: &mut Seen| now.saturating_sub(v.last_seen) <= WEEK_MS);
+        // Stage only on the first processable row. No map mutation is visible
+        // until all rows and the final file-identity fence have succeeded.
+        let mut staged_seen = None;
         let mut stmt = sql(db.prepare("SELECT id,ts,thread_id,feedback_log_body FROM logs WHERE id > ?1 AND id <= ?2 AND level IN ('WARN','ERROR') AND (target LIKE 'codex_core::responses_retry%' OR target LIKE 'codex_core::session%') AND feedback_log_body LIKE ?3 ORDER BY id LIMIT 257"))?;
         let mut rows = sql(stmt.query(rusqlite::params![last, maximum, format!("%{TRIGGER}%")]))?;
         let mut incidents = Vec::new();
@@ -312,6 +309,11 @@ impl Monitor {
                 thread.as_deref().unwrap_or("unknown"),
                 turn.as_deref().unwrap_or("unknown")
             );
+            let seen = staged_seen.get_or_insert_with(|| {
+                let mut seen = if replaced { BTreeMap::new() } else { self.seen.clone() };
+                seen.retain(|_, v: &mut Seen| now.saturating_sub(v.last_seen) <= WEEK_MS);
+                seen
+            });
             if !seen.contains_key(&key) && seen.len() >= SEEN_LIMIT {
                 return Err(ObserverError("observer_capacity"));
             }
@@ -355,7 +357,13 @@ impl Monitor {
         }
         self.identity = Some(identity);
         self.cursor = Some(cursor);
-        self.seen = seen;
+        if let Some(seen) = staged_seen {
+            self.seen = seen;
+        } else if replaced {
+            self.seen.clear();
+        } else {
+            self.seen.retain(|_, v| now.saturating_sub(v.last_seen) <= WEEK_MS);
+        }
         Ok(incidents)
     }
 }
