@@ -124,16 +124,71 @@ async fn in_worker<T: Send + 'static>(
     .map_err(|_| "Codex transform worker failed")?
 }
 
+#[derive(Clone)]
+struct Discovery {
+    context: Option<Context>,
+    scope: String,
+}
+
+struct DiscoveryEntry {
+    original: Arc<RawMap>,
+    headers: HeaderMap,
+    target: String,
+    discovery: Discovery,
+}
+
+// One request-local pure result only: no epochs, preparations, folded bodies,
+// cache decisions, serialized bytes or compressed output can live here.
+#[derive(Default)]
+struct DiscoveryMemo {
+    entry: Option<DiscoveryEntry>,
+    #[cfg(test)]
+    discoveries: usize,
+}
+impl DiscoveryMemo {
+    fn discover(
+        &mut self,
+        original: &Arc<RawMap>,
+        headers: &HeaderMap,
+        target: &str,
+    ) -> Result<Discovery, String> {
+        if let Some(entry) = &self.entry {
+            if Arc::ptr_eq(&entry.original, original)
+                && entry.headers == *headers
+                && entry.target == target
+            {
+                return Ok(entry.discovery.clone());
+            }
+        }
+        // Release the previous key/result before allocating a replacement. A
+        // computed None context is a hit, unlike an absent memo entry.
+        self.entry = None;
+        #[cfg(test)]
+        { self.discoveries += 1; }
+        // Preserve alias-before-history scope admission/error order.
+        let context = AliasState::context(original, headers, target)?;
+        let scope = history::scope(original, headers, target)?;
+        let discovery = Discovery { context, scope };
+        self.entry = Some(DiscoveryEntry {
+            original: original.clone(),
+            headers: headers.clone(),
+            target: target.to_owned(),
+            discovery: discovery.clone(),
+        });
+        Ok(discovery)
+    }
+}
+
 async fn plan(
     original: Arc<RawMap>,
     headers: HeaderMap,
     target: String,
-) -> Result<(RawMap, HeaderMap, Option<Context>), String> {
+    mut memo: DiscoveryMemo,
+) -> Result<(RawMap, HeaderMap, Option<Context>, DiscoveryMemo), String> {
     in_worker(CPU.clone(), move |cancelled| {
         // Discovery reads the immutable request. Only the admitted worker may
         // clone the mutable attempt, after its first cancellation check.
-        let context = AliasState::context(&original, &headers, &target)?;
-        let scope = history::scope(&original, &headers, &target)?;
+        let Discovery { context, scope } = memo.discover(&original, &headers, &target)?;
         let mut body = clone_original(&original);
         HISTORY
             .lock()
@@ -142,7 +197,7 @@ async fn plan(
         if cancelled.load(Ordering::Acquire) {
             return Err("Codex transform canceled".to_string());
         }
-        Ok((body, headers, context))
+        Ok((body, headers, context, memo))
     })
     .await
 }
@@ -160,6 +215,7 @@ pub(crate) async fn dispatch(
     options: responses::RequestOptions,
 ) -> Response {
     let original = Arc::new(payload.map);
+    let mut discovery = DiscoveryMemo::default();
     let mut allowance = Allowance::new(preset.config.max_retry);
     let mut rotations = 0usize;
     let mut force: Option<Context> = None;
@@ -233,7 +289,9 @@ pub(crate) async fn dispatch(
                 preset.config.auth_headers[key].clone(),
                 stream,
             );
-            let planned = match plan(original.clone(), headers, connected.clone()).await {
+            let (body, headers, context, memo) = match plan(
+                original.clone(), headers, connected.clone(), std::mem::take(&mut discovery),
+            ).await {
                 Ok(result) => result,
                 Err(_) => {
                     return local_error(
@@ -243,6 +301,8 @@ pub(crate) async fn dispatch(
                     )
                 }
             };
+            // Pure discovery survives a CAS loss; mutable preparation does not.
+            discovery = memo;
             if preset
                 .key_index
                 .compare_exchange(
@@ -253,7 +313,7 @@ pub(crate) async fn dispatch(
                 )
                 .is_ok()
             {
-                break planned;
+                break (body, headers, context);
             }
         };
         if let Some(context) = &mut context {
@@ -500,12 +560,181 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn discovery_key_is_exact_bounded_and_errors_are_not_cached() {
+        let original = Arc::new(original());
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer authored-A"));
+        let target = "https://authored.invalid/v1";
+        let mut memo = DiscoveryMemo::default();
+        let first = memo.discover(&original, &headers, target).unwrap();
+        assert_eq!(Arc::strong_count(&original), 2);
+        for _ in 0..20 { memo.discover(&original, &headers, target).unwrap(); }
+        assert_eq!(memo.discoveries, 1);
+        assert_eq!(Arc::strong_count(&original), 2);
+
+        // History uses a broader authentication projection than identity.
+        headers.insert("x-project-synthetic", HeaderValue::from_static("project-a"));
+        let history_only = memo.discover(&original, &headers, target).unwrap();
+        assert_eq!(first.context.as_ref().unwrap().scope(), history_only.context.as_ref().unwrap().scope());
+        assert_ne!(first.scope, history_only.scope);
+        headers.insert("authorization", HeaderValue::from_static("Bearer authored-B"));
+        let account = memo.discover(&original, &headers, target).unwrap();
+        assert_ne!(account.context.as_ref().unwrap().scope(), first.context.as_ref().unwrap().scope());
+        let moved = memo.discover(&original, &headers, "https://other-authored.invalid/v1").unwrap();
+        assert_ne!(moved.scope, account.scope);
+        assert_ne!(moved.context.as_ref().unwrap().scope(), account.context.as_ref().unwrap().scope());
+        assert_eq!(memo.discoveries, 4);
+
+        // Even irrelevant headers and ordered duplicate values are exact keys.
+        headers.append("x-trace", HeaderValue::from_static("a"));
+        headers.append("x-trace", HeaderValue::from_static("b"));
+        memo.discover(&original, &headers, target).unwrap();
+        headers.remove("x-trace");
+        headers.append("x-trace", HeaderValue::from_static("b"));
+        headers.append("x-trace", HeaderValue::from_static("a"));
+        memo.discover(&original, &headers, target).unwrap();
+        assert_eq!(memo.discoveries, 6);
+        let other = Arc::new((*original).clone());
+        memo.discover(&other, &headers, target).unwrap();
+        assert_eq!(memo.discoveries, 7, "same bytes in a new immutable original are not the same key");
+        assert_eq!(Arc::strong_count(&original), 1, "replaced key must be released");
+        assert_eq!(Arc::strong_count(&other), 2);
+        memo.discover(&original, &headers, target).unwrap();
+        assert_eq!(Arc::strong_count(&other), 1);
+        assert_eq!(memo.discoveries, 8, "single-entry memo must not retain an older key");
+
+        headers.append("authorization", HeaderValue::from_static("Bearer authored-C"));
+        for _ in 0..2 {
+            let err = memo.discover(&original, &headers, &"x".repeat(4097)).err().unwrap();
+            assert_eq!(err, "ambiguous effective authentication header", "alias discovery must still fail before history scope");
+            assert!(memo.entry.is_none());
+        }
+        assert_eq!(Arc::strong_count(&original), 1);
+        assert_eq!(memo.discoveries, 10, "discovery errors must not be retained");
+    }
+
+    #[test]
+    fn memo_templates_never_capture_committed_epochs_or_skip_live_history() {
+        let original: RawMap = serde_json::from_str(r#"{"model":"runtime-live","session_id":"authored-session","input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{ "role":"developer", "content":"old", "annotations":{"n":900719925474099312345,"x":1,"x":2,"s":"\ud800"}},{"role":"user","content":"latest"}]}"#).unwrap();
+        let original = Arc::new(original);
+        let before = serde_json::to_vec(&*original).unwrap();
+        let headers = HeaderMap::new();
+        let target = "https://live-authored.invalid";
+        let mut memo = DiscoveryMemo::default();
+        let mut aliases = AliasState::new(0).unwrap();
+        let mut history = history::History::new();
+        let first = memo.discover(&original, &headers, target).unwrap();
+        let mut context = first.context.unwrap();
+        aliases.prepare_with_interval(&mut context, &mut (*original).clone(), &mut headers.clone(), 1, 1).unwrap();
+        assert!(context.active().is_none());
+        let mut epochs = Vec::new();
+        for now in [2, 3, 4] {
+            let Discovery { context, scope } = memo.discover(&original, &headers, target).unwrap();
+            let mut context = context.unwrap();
+            assert!(context.active().is_none(), "memo must return never-prepared templates");
+            assert!(!context.proactively_rotated());
+            let mut body = (*original).clone();
+            assert!(history.transform(&mut body, &scope, now).unwrap());
+            let mut wire_headers = headers.clone();
+            aliases.prepare_with_interval(&mut context, &mut body, &mut wire_headers, now, 1).unwrap();
+            assert!(context.proactively_rotated(), "every real preparation must see live counts");
+            let epoch = context.active().unwrap().to_owned();
+            assert!(!epochs.contains(&epoch));
+            assert_eq!(body["session_id"].get(), format!("\"{epoch}\""));
+            for (name, raw) in original.iter().filter(|(name, _)| !matches!(name.as_str(), "input" | "session_id")) {
+                assert_eq!(body[name].get(), raw.get());
+            }
+            assert!(body["input"].get().contains(r#""n":900719925474099312345,"x":1,"x":2,"s":"\ud800""#));
+            epochs.push(epoch);
+        }
+        // Reactive rotation sees the current shared state; stale template is
+        // not used as a committed failure snapshot.
+        let mut current = memo.discover(&original, &headers, target).unwrap().context.unwrap();
+        aliases.prepare_with_interval(&mut current, &mut (*original).clone(), &mut headers.clone(), 5, 0).unwrap();
+        assert_eq!(current.active(), Some(epochs.last().unwrap().as_str()));
+        aliases.rotate(&mut current, 6).unwrap();
+        let active = current.active().unwrap().to_owned();
+        let mut fresh = memo.discover(&original, &headers, target).unwrap().context.unwrap();
+        assert!(fresh.active().is_none());
+        aliases.prepare_with_interval(&mut fresh, &mut (*original).clone(), &mut headers.clone(), 7, 0).unwrap();
+        assert_eq!(fresh.active(), Some(active.as_str()));
+
+        // TTL expiry and a replaced cache are observed despite a pure memo hit.
+        let expired = 24 * 60 * 60 * 1000 + 10;
+        let Discovery { context, scope } = memo.discover(&original, &headers, target).unwrap();
+        let mut context = context.unwrap();
+        aliases.prepare_with_interval(&mut context, &mut (*original).clone(), &mut headers.clone(), expired, 0).unwrap();
+        assert!(context.active().is_none());
+        let mut warm = (*original).clone();
+        history.transform(&mut warm, &scope, expired).unwrap();
+        let mut cold = (*original).clone();
+        history::History::new().transform(&mut cold, &scope, expired).unwrap();
+        assert_eq!(serde_json::to_vec(&warm).unwrap(), serde_json::to_vec(&cold).unwrap());
+        assert_eq!(memo.discoveries, 1);
+        assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn cas_replans_use_effective_headers_without_speculative_preparations() {
+        for keys in [1, 2] {
+            for overridden in [false, true] {
+                let original = Arc::new(original());
+                let before = serde_json::to_vec(&*original).unwrap();
+                let index = std::sync::atomic::AtomicUsize::new(0);
+                let mut memo = DiscoveryMemo::default();
+                let mut aliases = AliasState::new(0).unwrap();
+                let mut allowance = Allowance::new(2);
+                for ordinal in 0..3 {
+                    let sequence = index.load(Ordering::Relaxed);
+                    let key = sequence % keys;
+                    let mut headers = HeaderMap::new();
+                    headers.insert("authorization", HeaderValue::from_static(if overridden || key == 0 { "Bearer authored-A" } else { "Bearer authored-B" }));
+                    let (mut body, mut headers, context, next) = plan(original.clone(), headers,
+                        "https://cas-authored.invalid".into(), memo).await.unwrap();
+                    memo = next;
+                    if ordinal < 2 { index.fetch_add(1, Ordering::Relaxed); }
+                    let committed = index.compare_exchange(sequence, sequence.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_ok();
+                    assert_eq!(committed, ordinal == 2);
+                    assert_eq!(allowance.used(), 0);
+                    if committed {
+                        let mut context = context.unwrap();
+                        aliases.prepare_with_interval(&mut context, &mut body, &mut headers, 1, 1).unwrap();
+                        assert!(context.active().is_none(), "CAS losses must not allocate preparation counts");
+                        aliases.prepare_with_interval(&mut context, &mut (*original).clone(), &mut HeaderMap::new(), 2, 1).unwrap();
+                        assert!(context.proactively_rotated(), "first committed preparation must count exactly once");
+                        allowance.submitted().unwrap();
+                    }
+                }
+                assert_eq!(memo.discoveries, if keys == 1 || overridden { 1 } else { 3 });
+                assert_eq!(index.load(Ordering::Relaxed), 3);
+                assert_eq!(allowance.used(), 1);
+                assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn identical_discovery_is_computed_once_including_inactive_context() {
+        for original in [original(), serde_json::from_str(r#"{"model":"authored","input":[]}"#).unwrap()] {
+            let original = Arc::new(original);
+            let mut memo = DiscoveryMemo::default();
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_static("Bearer authored"));
+            let first = memo.discover(&original, &headers, "https://authored.invalid").unwrap();
+            let second = memo.discover(&original, &headers, "https://authored.invalid").unwrap();
+            assert_eq!(first.scope, second.scope);
+            assert_eq!(first.context.as_ref().map(Context::scope), second.context.as_ref().map(Context::scope));
+            assert_eq!(memo.discoveries, 1, "repeat pure discovery, including None, must be memoized");
+        }
+    }
+
     #[tokio::test]
     async fn request_clone_runs_in_worker_and_original_raw_stays_exact() {
         let original = Arc::new(original());
         let before = serde_json::to_vec(&*original).unwrap();
         let clones = ORIGINAL_CLONES.with(std::cell::Cell::get);
-        let (body, _, _) = plan(original.clone(), HeaderMap::new(), "https://authored.invalid".into()).await.unwrap();
+        let (body, _, _, _) = plan(original.clone(), HeaderMap::new(), "https://authored.invalid".into(), DiscoveryMemo::default()).await.unwrap();
         assert_eq!(ORIGINAL_CLONES.with(std::cell::Cell::get), clones,
             "deep request clone must not run on the async executor");
         assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
