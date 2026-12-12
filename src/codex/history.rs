@@ -1,7 +1,7 @@
 //! Maximal-only Responses history folding derived from Nayumi safe-fold.js,
 //! pin 8ffd8d675dbab442bde46096a8ed9627f4bbacd8. Modified for raw-preserving
 //! Rust, volatile bounded cache, no windowed policy, no persistence/telemetry.
-use super::{digest, identity::Js, RawMap};
+use super::{digest, identity::{Js, OriginalInput}, RawMap};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -896,6 +896,30 @@ impl History {
         now: u64,
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
+        self.transform_core(body, scope, now, cancel, None)
+    }
+    /// H5 handoff: consume identity's one aggregate original view at the SAME
+    /// point as standalone history parsing, after cancellation/scope/stored
+    /// conversation/array/byte/raw-item admission. Generated-output validation
+    /// and every cache/cancellation/publication proof are still performed.
+    pub(crate) fn transform_guarded_with_input(
+        &mut self,
+        body: &mut RawMap,
+        scope: &str,
+        now: u64,
+        cancel: &AtomicBool,
+        original: OriginalInput<'_>,
+    ) -> Result<bool, String> {
+        self.transform_core(body, scope, now, cancel, Some(original))
+    }
+    fn transform_core(
+        &mut self,
+        body: &mut RawMap,
+        scope: &str,
+        now: u64,
+        cancel: &AtomicBool,
+        original: Option<OriginalInput<'_>>,
+    ) -> Result<bool, String> {
         canceled(cancel)?;
         if scope.len() > 4096 {
             return Err("history scope exceeds bound".into());
@@ -924,7 +948,15 @@ impl History {
         if raws.len() > MAX_ITEMS {
             return Err("history input exceeds item bound".into());
         }
-        let Js::Array(values) = Js::parse(input.get())? else {
+        let view = match original {
+            Some(original) => original.into_view(input)?,
+            None => {
+                #[cfg(test)]
+                super::identity::ORIGINAL_PARSE_WORK.with(|work| work.set(work.get() + 1));
+                Js::parse(input.get())?
+            }
+        };
+        let Js::Array(values) = view else {
             return Ok(false);
         };
         let mut items = Vec::with_capacity(raws.len());
@@ -1120,6 +1152,22 @@ fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optimization_h5_original_view_constructed_once() {
+        let original: RawMap = serde_json::from_str(r#"{"model":"authored","input":[{"role":"user","content":"first"},{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"current"}]}"#).unwrap();
+        let headers = http::HeaderMap::new();
+        super::super::identity::ORIGINAL_PARSE_WORK.with(|work| work.set(0));
+        let (context, input) = super::super::identity::AliasState::context_with_input(
+            &original, &headers, "https://synthetic.invalid/v1").unwrap();
+        assert!(context.is_some());
+        let key = scope(&original, &headers, "https://synthetic.invalid/v1").unwrap();
+        let mut body = original.clone();
+        assert_eq!(History::new().transform_guarded_with_input(
+            &mut body, &key, 1, &AtomicBool::new(false), input), Ok(true));
+        assert_eq!(super::super::identity::ORIGINAL_PARSE_WORK.with(|work| work.get()), 1,
+            "pure discovery must hand its one aggregate original view into history");
+    }
+
     #[test]
     fn optimization_h2_reuses_only_last_validated_rebound_render() {
         let source: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{ "role":"developer", "content":"native", "n":9007199254740993,"x":1,"x":2},{"role":"user","content":"current"}]}"#).unwrap();

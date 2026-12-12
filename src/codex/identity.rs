@@ -8,6 +8,12 @@ use http::{HeaderMap, HeaderValue};
 use serde_json::value::RawValue;
 use std::collections::VecDeque;
 
+#[cfg(test)]
+thread_local! {
+    // Only original-input parse observations; no runtime counters or raw retention.
+    pub(super) static ORIGINAL_PARSE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const SESSION_HEADERS: [&str; 4] = [
     "session_id",
     "x-session-id",
@@ -184,7 +190,6 @@ impl Js {
     }
     fn render(&self, stable: bool, out: &mut impl CanonicalOutput) {
         fn quote(units: &[u16], out: &mut impl CanonicalOutput) {
-            use std::fmt::Write;
             out.push('"');
             for ch in char::decode_utf16(units.iter().copied()) {
                 match ch {
@@ -547,6 +552,27 @@ fn js_number(n: f64) -> String {
     out
 }
 
+/// Worker-local original input/view pair. The raw borrow pins the exact
+/// immutable source association; only its Js view moves into history. No Clone
+/// implementation: a plan cannot accidentally multiply the aggregate tree.
+pub(crate) struct OriginalInput<'a> {
+    raw: Option<&'a RawValue>,
+    view: Option<Js>,
+}
+impl OriginalInput<'_> {
+    pub(super) fn into_view(self, input: &RawValue) -> Result<Js, String> {
+        match (self.raw, self.view) {
+            (Some(raw), Some(view)) if raw.get() == input.get() => Ok(view),
+            _ => Err("history original input association changed".into()),
+        }
+    }
+}
+fn parse_original(input: &RawValue) -> Result<Js, String> {
+    #[cfg(test)]
+    ORIGINAL_PARSE_WORK.with(|work| work.set(work.get() + 1));
+    Js::parse(input.get())
+}
+
 #[derive(Clone)]
 pub(crate) struct Context {
     key: String,
@@ -597,10 +623,32 @@ impl AliasState {
         headers: &HeaderMap,
         upstream: &str,
     ) -> Result<Option<Context>, String> {
-        let Some(input) = body.get("input") else {
-            return Ok(None);
+        Self::context_with_input(body, headers, upstream).map(|(context, _)| context)
+    }
+    /// Same admission/error order as context: parse original input FIRST,
+    /// before stored-conversation controls, session carriers, auth and model.
+    /// Consume the returned token only after history scope succeeds, on a fresh
+    /// clone of this exact immutable body; never memoize it across attempts.
+    pub(crate) fn context_with_input<'a>(
+        body: &'a RawMap,
+        headers: &HeaderMap,
+        upstream: &str,
+    ) -> Result<(Option<Context>, OriginalInput<'a>), String> {
+        let raw = body.get("input").map(Box::as_ref);
+        let original = OriginalInput {
+            raw,
+            view: raw.map(parse_original).transpose()?,
         };
-        let history = Js::parse(input.get())?;
+        let context = Self::context_from_view(body, headers, upstream, original.view.as_ref())?;
+        Ok((context, original))
+    }
+    fn context_from_view(
+        body: &RawMap,
+        headers: &HeaderMap,
+        upstream: &str,
+        history: Option<&Js>,
+    ) -> Result<Option<Context>, String> {
+        let Some(history) = history else { return Ok(None); };
         let Some(items) = history.array().filter(|a| !a.is_empty()) else {
             return Ok(None);
         };
