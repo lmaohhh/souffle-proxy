@@ -636,12 +636,41 @@ fn is_stage(s: &str) -> bool {
 }
 fn json_hash(v: &Value) -> Result<String, String> {
     validate_value(v, CHECKPOINT_DECODED, 0)?;
-    let mut writer = BoundedVec {
-        bytes: Vec::new(),
-        limit: CHECKPOINT_DECODED,
-    };
+    let mut writer = BoundedDigest::new(CHECKPOINT_DECODED);
     serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
-    Ok(super::digest(&writer.bytes))
+    Ok(writer.finish())
+}
+
+/// Hash the serializer's exact byte stream without retaining the full JSON.
+struct BoundedDigest {
+    digest: ring::digest::Context,
+    written: usize,
+    limit: usize,
+}
+impl BoundedDigest {
+    fn new(limit: usize) -> Self {
+        Self { digest: ring::digest::Context::new(&ring::digest::SHA256), written: 0, limit }
+    }
+    fn finish(self) -> String {
+        let digest = self.digest.finish();
+        let mut out = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+impl Write for BoundedDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.checked_add(bytes.len())
+            .filter(|n| *n <= self.limit)
+            .ok_or_else(|| std::io::Error::other("decoded capsule limit"))?;
+        self.digest.update(bytes);
+        self.written = next;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 // Stop oversized/deeply nested authored or restored JSON before serde recurses or
 // hashing grows an unbounded temporary. Serialized-byte cap remains independent.
@@ -834,6 +863,41 @@ fn decode(kind: Kind, bytes: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bounded_json_hash_reference(v: &Value) -> Result<String, String> {
+        validate_value(v, CHECKPOINT_DECODED, 0)?;
+        let mut writer = BoundedVec { bytes: Vec::new(), limit: CHECKPOINT_DECODED };
+        serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
+        Ok(super::super::digest(&writer.bytes))
+    }
+
+    #[test]
+    fn streamed_capsule_hash_matches_bounded_vec_reference() {
+        let values = [
+            Value::Null, serde_json::json!([true, false, 0, -1, 1.25, 1e100]),
+            serde_json::json!({"z":"\u{0000}\n\r\t\\\"", "a":"Authored 😃 中 é", "nested":[{"b":2,"a":1}]}),
+            Value::String("escape\n😃\\".repeat(16384)),
+        ];
+        for value in values {
+            assert_eq!(json_hash(&value), bounded_json_hash_reference(&value));
+        }
+    }
+
+    #[test]
+    fn streamed_hash_enforces_exact_serialized_limit() {
+        for length in [CHECKPOINT_DECODED - 3, CHECKPOINT_DECODED - 2, CHECKPOINT_DECODED - 1] {
+            let value = Value::String("x".repeat(length));
+            let actual = json_hash(&value);
+            assert_eq!(actual, bounded_json_hash_reference(&value));
+            assert_eq!(actual.is_ok(), length + 2 <= CHECKPOINT_DECODED);
+        }
+        let escaped = Value::String("\u{0000}".repeat(CHECKPOINT_DECODED / 6 + 1));
+        assert_eq!(json_hash(&escaped).unwrap_err(), "capsule hash serialization limit");
+        let mut deep = Value::Null;
+        for _ in 0..120 { deep = Value::Array(vec![deep]); }
+        assert_eq!(json_hash(&deep).unwrap_err(), "capsule JSON work/depth limit");
+    }
+
+
     #[cfg(windows)]
     struct Fixture {
         base: PathBuf,
