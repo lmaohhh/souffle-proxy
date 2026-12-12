@@ -148,11 +148,14 @@ The [use-case matrix](CONFIGURATION.md#which-configuration-should-i-use) covers 
 
 **Codex-oriented Responses, with Rust-owned recovery.** `"souffle-codex": true`
 selects maximal folding, coordinated aliases and local fresh-chat recovery through
-your installed native Codex app-server. The final release is still pending: fresh
-PGO, exact-hash H2/H3/compatibility and Windows console visual/timing checks need
-executed receipts. Authored loopback/native-peer cases are synthetic mechanism
-evidence, not installed-client/provider compatibility, uninterrupted eight-hour
-operation or privacy acceptance.
+your installed native Codex app-server. The original `0947d9c` handoff completed
+fresh two-variant PGO, exact-hash authored H2/H3/legacy checks and bounded native
+console timing/screen-buffer checks. That receipt belongs to those images, not
+a later source build. Current source also has training-only fast retry waits;
+its fresh accelerated PGO qualification is separate. Pixel capture was unavailable.
+Authored loopback/native-peer cases are synthetic mechanism evidence, not
+installed-client/provider compatibility, uninterrupted eight-hour operation or
+exhaustive privacy acceptance.
 
 Nayumi's inspected Hybrid1.2.1 public tree at
 `8ffd8d675dbab442bde46096a8ed9627f4bbacd8` contains binaries, documentation,
@@ -273,7 +276,8 @@ shell. Release defaults remain native CPU, fat LTO, one codegen unit and
 panic-abort. `retry-400` is a separate variant for Chat HTTP 400; it does not make
 ordinary/classic native 400s retryable or grant extra Codex sends.
 
-Tracked synthetic control checks (no provider credentials or real histories):
+Maintainer-only synthetic control checks (kept local, **not included in the public
+product-source tree**; no provider credentials or real histories):
 
 ```bash
 python -m unittest scripts.test_codex_acceptance_controls
@@ -303,11 +307,13 @@ minimum both count. A short suite or restarted segments cannot replace the soak;
 run only within an explicitly granted suitable window. Installed app-server
 compatibility and real provider hard-limit behavior are not proved by mocks.
 
-### Pending final release binding
+### Per-build final release binding
 
-**Template only: `PENDING_FINAL_ARTIFACT_BINDING`.** No values below identify an
-accepted Souffle artifact yet. The release owner must attach the filled receipt
-beside the exact binary and matching Corresponding Source/control bundle:
+**Template for a new build: `PENDING_FINAL_ARTIFACT_BINDING`.** The original
+`0947d9c` local handoff has an immutable `PASS_WITH_DECLARED_LIMITS` binding; that
+is not provenance for an executable rebuilt from newer source. Before distributing
+a new binary, attach its filled receipt beside the exact image and matching
+Corresponding Source/control bundle:
 
 | Binding field | Required value before distribution |
 |---|---|
@@ -326,8 +332,10 @@ is performed by these instructions.
 
 ## Authored acceptance and PGO controls
 
-The callable controls use deterministic, newly authored RAM fixtures, not captured
-sessions. They launch only owned loopback peers and disposable test instances.
+The maintainer's private callable controls use deterministic, newly authored RAM
+fixtures, not captured sessions. They are separate from the public build-it-yourself
+product source and must be supplied locally before these commands can run.
+They launch only owned loopback peers and disposable test instances.
 New-mode tests explicitly bind a synthetic Codex home, recovery store and authored
 native console peer; they never discover or launch your installed Codex CLI.
 
@@ -346,8 +354,14 @@ counter sums, merges, profile-use builds and rechecks the exact artifact. It
 requires an explicit fresh run root/name and production feature variant; it does
 not run from `plan`, resume old profiles, activate a deployment or certify the
 separately scheduled continuity/visual/filesystem gates. Default and `retry-400`
-variants use distinct target/profile roots. **Prepared controls are not a final
-product or performance PASS.**
+variants use distinct target/profile roots. Instrumented training retains the full
+210-case workload and 44 phase profiles, with retry sleeps capped at 1 ms. Default
+`--final-checks fast` runs 205 final-image workload cases, ordinary first-retry
+witnesses, retained checks and closure checks; five full-budget cases are explicitly
+deferred, not counted as passed. `--final-checks full` opts into their real waits.
+The independent schema-3 verifier reads hash-bound receipts by default rather than
+running the same slow corpus again. **Prepared controls are not a final product or
+performance PASS.**
 
 ## Troubleshooting and upgrades
 

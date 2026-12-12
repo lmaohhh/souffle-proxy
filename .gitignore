@@ -20,3 +20,4 @@ __pycache__/
 /scripts/collect_dependency_notices.py
 /scripts/verify_codex_transfer.py
 /scripts/pgo_scope.py
+/scripts/authored_pgo_scope.py

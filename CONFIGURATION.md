@@ -80,12 +80,14 @@ repaired. Check source and startup diagnostics for any other option.
 ## souffle-codex development contract
 
 This section describes the source-level contract of the 1.2.1-derived mode, **not
-final-executable acceptance or a deployment instruction**. Keep it off until the
-exact artifact/configuration is accepted. Installed app-server/schema/provider
-compatibility, final-hash H2/H3/legacy coverage, fresh PGO, Windows conflict-console
-visual/timing checks and extended continuity evidence are still pending for the
-final release. Existing classic behavior remains a required compatibility gate;
-a source description is not a recorded suite PASS.
+a deployment instruction**. Keep it off until your exact artifact/configuration is
+accepted. The original `0947d9c` local handoff has two-variant PGO, final-hash
+H2/H3/legacy and bounded Windows conflict-console timing/screen-buffer receipts.
+Those do not transfer to a rebuilt image or certify pixel capture, installed
+app-server/schema/provider compatibility, exhaustive privacy or extended continuity.
+Current training-only fast waits require their own fresh accelerated PGO evidence.
+Existing classic behavior remains a required compatibility gate; a source
+description is not a recorded suite PASS.
 
 | Preset control | Type / default | Boundary |
 |---|---|---|
@@ -347,7 +349,9 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 
 See [build, verification and release evidence](README.md#build-verification-and-release-evidence)
 for locked default/retry-400 tests and all-target Clippy commands, ordinary versus
-PGO builds, exact-executable checks and the pending artifact/source/control receipt.
+PGO builds, exact-executable checks and the per-build artifact/source/control binding.
+The original local handoff's scoped acceptance does not certify a later source build.
+Maintainer-only external controls are kept local, outside this public product tree.
 Do not infer final acceptance from this configuration table or a source test.
 Native app-server/schema/provider compatibility and non-Windows execution remain
 uncertified here; fresh PGO and extended same-hash continuity need actual evidence.
