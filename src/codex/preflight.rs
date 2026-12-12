@@ -185,19 +185,34 @@ pub(crate) struct BufferedInspection {
 }
 
 pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout: Duration) -> BufferedInspection {
-    let mut chunks = Vec::new();
-    let mut inspection = Vec::new();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut first: Option<usize> = None;
+    let mut aggregate: Option<Vec<u8>> = None;
+    let mut size = 0usize;
     let deadline=tokio::time::Instant::now()+timeout;
     let mut complete=false;
     let mut timed_out=false;
     loop {
         match tokio::time::timeout_at(deadline,upstream.next()).await {
             Ok(Some(Ok(chunk))) => {
-                let remaining=cap.saturating_sub(inspection.len());
-                let over=chunk.len()>remaining;
-                inspection.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                let over = chunk.len() > cap.saturating_sub(size);
                 chunks.push(chunk);
                 if over { break; }
+                let chunk = chunks.last().expect("received chunk was retained");
+                if chunk.is_empty() { continue; }
+                if let Some(buffer) = &mut aggregate {
+                    buffer.extend_from_slice(chunk);
+                } else if let Some(index) = first {
+                    let mut buffer = Vec::with_capacity(size + chunk.len());
+                    buffer.extend_from_slice(&chunks[index]);
+                    buffer.extend_from_slice(chunk);
+                    aggregate = Some(buffer);
+                } else {
+                    // The raw replay queue already owns this chunk. Borrow it
+                    // at EOF, without copying bytes or cloning a Bytes handle.
+                    first = Some(chunks.len() - 1);
+                }
+                size += chunk.len();
             }
             Ok(Some(Err(error))) => {
                 upstream.prepend_buffered(chunks,Some(error));
@@ -207,7 +222,10 @@ pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout
             Err(_) => { timed_out=true; break; }
         }
     }
-    let value=complete.then(|| serde_json::from_slice(&inspection).ok()).flatten();
+    let value = complete.then(|| {
+        let inspection = aggregate.as_deref().unwrap_or_else(|| first.map_or(&[][..], |index| chunks[index].as_ref()));
+        serde_json::from_slice(inspection).ok()
+    }).flatten();
     upstream.prepend_buffered(chunks,None);
     BufferedInspection { value,complete,timed_out }
 }
