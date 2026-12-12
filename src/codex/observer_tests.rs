@@ -212,6 +212,7 @@ fn source_projection_matches_full_revalidation_without_checkpoint_copy() {
     assert_eq!(m.revalidate_source(&sealed).err().unwrap().0, "source_settings_changed");
     state.execute("UPDATE threads SET model='authored-model'", []).unwrap();
     f.thread(&state, "parent");
+    turn(&history, "parent", "parent-turn", "failed", 1, 1699999800);
     state.execute("INSERT INTO thread_spawn_edges VALUES('parent','source')", []).unwrap();
     compare(&m, &sealed);
     assert!(m.revalidate_source(&sealed).is_err(), "fresh ancestry changes must not be cached");
