@@ -376,6 +376,63 @@ fn sealed_session(f: &Fixture, c: &mut Controller, phase: &str) -> (Session, Arc
     c.store.replace_receipt(&candidate.event_id,1,session.update(&recovery).unwrap()).unwrap();
     (session,candidate)
 }
+
+#[tokio::test]
+async fn revalidation_steering_after_each_seal_remains_fenced() {
+    struct SteeringFacts {
+        native: NativeFacts,
+        store: Arc<CapsuleStore>,
+        home: PathBuf,
+        phase: &'static str,
+        applied: std::sync::atomic::AtomicBool,
+    }
+    impl Facts for SteeringFacts {
+        fn current(&self, sealed: &RecoveryCandidate) -> Result<SourceSettings, String> {
+            let receipt = self.store.current_receipt(&sealed.event_id)?;
+            if receipt.state["phase"] == self.phase && !self.applied.swap(true, Ordering::SeqCst) {
+                // Mutate authored WAL only after observing the real durable seal;
+                // NativeFacts must reread source, never reuse prior eligibility.
+                let state = rusqlite::Connection::open(self.home.join("state_5.sqlite")).unwrap();
+                state.execute("UPDATE threads SET model='steered-model' WHERE id='source'", []).unwrap();
+            }
+            self.native.current(sealed)
+        }
+        fn destination(&self, id: &str) -> Result<Option<DestinationEvidence>, String> {
+            self.native.destination(id)
+        }
+    }
+    for phase in ["create_reserved", "preparation_reserved", "continue_reserved"] {
+        let f = Fixture::new();
+        let mut c = f.controller();
+        let (session, candidate) = sealed_session(&f, &mut c, "fresh");
+        let current = c.store.load(&candidate.event_id).unwrap();
+        let facts = Arc::new(SteeringFacts {
+            native: NativeFacts { home: HomeIdentity::open(&f.paths.home).unwrap() },
+            store: c.store.clone(), home: f.paths.home.clone(), phase,
+            applied: std::sync::atomic::AtomicBool::new(false),
+        });
+        let recovery = protocol::Recovery::restore(session.source.clone(), &session.protocol).unwrap();
+        let runner = Runner::new(session, recovery, current.receipt.generation, Some(candidate.clone()),
+            super::super::recovery_driver::Services {
+                store: c.store.clone(), facts: facts.clone(), connector: f.factory.clone(), stop: Stop::new(),
+            });
+        let (outcome, ram) = tokio::time::timeout(Duration::from_secs(5), runner.run()).await.unwrap();
+        assert_eq!(outcome, Outcome::Retained);
+        assert!(facts.applied.load(Ordering::SeqCst), "must reach durable {phase} barrier");
+        let current = c.store.load(&candidate.event_id).unwrap();
+        assert_eq!(current.receipt.state["phase"], phase, "new source settings cannot advance sealed reservation");
+        assert_eq!(ram.phase, phase);
+        let state = rusqlite::Connection::open(f.paths.home.join("state_5.sqlite")).unwrap();
+        let destination: i64 = state.query_row("SELECT count(*) FROM threads WHERE id='destination'", [], |r| r.get(0)).unwrap();
+        let history = rusqlite::Connection::open(f.paths.home.join("thread_history_1.sqlite")).unwrap();
+        let turns: i64 = history.query_row("SELECT count(*) FROM thread_turns WHERE thread_id='destination'", [], |r| r.get(0)).unwrap();
+        assert_eq!(destination, if phase == "create_reserved" {0} else {1});
+        assert_eq!(turns, if phase == "continue_reserved" {1} else {0}, "the reserved RPC must not reach the authored peer");
+        drop(history); drop(state); drop(facts); drop(candidate);
+        f.factory.store.lock().unwrap().take(); drop(c); f.dispose();
+    }
+}
+
 #[tokio::test]
 async fn supervisor_transient_load_failure_preserves_unsealed_ram_identity() {
     use std::os::windows::fs::OpenOptionsExt;
