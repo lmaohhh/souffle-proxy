@@ -13,41 +13,67 @@ pub(crate) const PREFIX_CAP: usize = 256 * 1024;
 pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, PrefixLimit, TimedOut }
 
 #[derive(Default)]
-pub(crate) struct Inspector { pending: Vec<u8>, decision: Option<Decision>, ordinary_error: bool, ordinary_closed: bool }
+pub(crate) struct Inspector {
+    pending: Vec<u8>,
+    scan: usize,
+    decision: Option<Decision>,
+    ordinary_error: bool,
+    ordinary_closed: bool,
+    #[cfg(test)]
+    scanned_bytes: usize,
+}
 impl Inspector {
     pub(crate) fn feed(&mut self, bytes: &[u8], cap: usize) -> Option<Decision> {
         if self.decision.is_some() { return self.decision; }
         self.pending.extend_from_slice(bytes);
+        let mut consumed = 0;
         loop {
-            // Exact selected grammar: \r?\n\r?\n, including mixed endings.
-            let next=self.pending.iter().enumerate().find_map(|(pos,byte)| {
-                if *byte!=b'\n' { return None; }
-                if self.pending.get(pos+1)==Some(&b'\n') { Some((pos,2)) }
-                else if self.pending.get(pos+1)==Some(&b'\r') && self.pending.get(pos+2)==Some(&b'\n') { Some((pos,3)) }
-                else { None }
-            });
-            let Some((pos,len)) = next else { break; };
-            let frame: Vec<_> = self.pending.drain(..pos+len).collect();
-            match frame_decision(&frame,&mut self.ordinary_closed) {
+            // Exact selected grammar: optional CR, LF, optional CR, LF, including mixed endings.
+            // Leave only an unfinished delimiter's first LF unexamined. Other
+            // bytes cannot become a delimiter when a later fragment arrives.
+            let end = loop {
+                if self.scan == self.pending.len() { break None; }
+                let pos = self.scan;
+                #[cfg(test)]
+                { self.scanned_bytes += 1; }
+                if self.pending[pos] == b'\n' {
+                    match (self.pending.get(pos + 1), self.pending.get(pos + 2)) {
+                        (Some(b'\n'), _) => break Some(pos + 2),
+                        (Some(13), Some(b'\n')) => break Some(pos + 3),
+                        (None, _) | (Some(13), None) => break None,
+                        _ => {}
+                    }
+                }
+                self.scan += 1;
+            };
+            let Some(end) = end else { break; };
+            let decision = frame_decision(&self.pending[consumed..end], &mut self.ordinary_closed);
+            consumed = end;
+            self.scan = end;
+            match decision {
                 Some(Decision::ErrorOnly) if self.ordinary_closed => {
-                    self.decision=Some(Decision::Continue);
-                    return self.decision;
+                    self.decision = Some(Decision::Continue);
                 }
                 Some(Decision::ErrorOnly) => self.ordinary_error = true,
                 Some(decision) => {
                     // Once an ordinary error starts EOF inspection, a later
                     // different failure is not a proven error-only envelope.
                     self.decision = Some(if self.ordinary_error { Decision::Continue } else { decision });
-                    return self.decision;
                 }
                 None if self.ordinary_error && self.ordinary_closed => {
-                    self.decision=Some(Decision::Continue);
-                    return self.decision;
+                    self.decision = Some(Decision::Continue);
                 }
                 None => {}
             }
+            if self.decision.is_some() { break; }
         }
-        if self.pending.len() >= cap { self.decision = Some(Decision::PrefixLimit); }
+        // Borrow complete frames in place, then shift the incomplete tail just
+        // once per feed, not once per frame in a coalesced transport chunk.
+        if consumed != 0 {
+            self.pending.drain(..consumed);
+            self.scan -= consumed;
+        }
+        if self.decision.is_none() && self.pending.len() >= cap { self.decision = Some(Decision::PrefixLimit); }
         self.decision
     }
     fn finish(&self) -> Decision {
@@ -159,19 +185,34 @@ pub(crate) struct BufferedInspection {
 }
 
 pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout: Duration) -> BufferedInspection {
-    let mut chunks = Vec::new();
-    let mut inspection = Vec::new();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut first: Option<usize> = None;
+    let mut aggregate: Option<Vec<u8>> = None;
+    let mut size = 0usize;
     let deadline=tokio::time::Instant::now()+timeout;
     let mut complete=false;
     let mut timed_out=false;
     loop {
         match tokio::time::timeout_at(deadline,upstream.next()).await {
             Ok(Some(Ok(chunk))) => {
-                let remaining=cap.saturating_sub(inspection.len());
-                let over=chunk.len()>remaining;
-                inspection.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                let over = chunk.len() > cap.saturating_sub(size);
                 chunks.push(chunk);
                 if over { break; }
+                let chunk = chunks.last().expect("received chunk was retained");
+                if chunk.is_empty() { continue; }
+                if let Some(buffer) = &mut aggregate {
+                    buffer.extend_from_slice(chunk);
+                } else if let Some(index) = first {
+                    let mut buffer = Vec::with_capacity(size + chunk.len());
+                    buffer.extend_from_slice(&chunks[index]);
+                    buffer.extend_from_slice(chunk);
+                    aggregate = Some(buffer);
+                } else {
+                    // The raw replay queue already owns this chunk. Borrow it
+                    // at EOF, without copying bytes or cloning a Bytes handle.
+                    first = Some(chunks.len() - 1);
+                }
+                size += chunk.len();
             }
             Ok(Some(Err(error))) => {
                 upstream.prepend_buffered(chunks,Some(error));
@@ -181,7 +222,10 @@ pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout
             Err(_) => { timed_out=true; break; }
         }
     }
-    let value=complete.then(|| serde_json::from_slice(&inspection).ok()).flatten();
+    let value = complete.then(|| {
+        let inspection = aggregate.as_deref().unwrap_or_else(|| first.map_or(&[][..], |index| chunks[index].as_ref()));
+        serde_json::from_slice(inspection).ok()
+    }).flatten();
     upstream.prepend_buffered(chunks,None);
     BufferedInspection { value,complete,timed_out }
 }
@@ -361,4 +405,143 @@ mod tests {
         while let Some(chunk)=body.next().await { got.extend_from_slice(&chunk.unwrap()); }
         assert_eq!(got,chunks.concat());
     }
+
+    #[test]
+    fn fragmented_delimiter_search_visits_each_byte_a_bounded_number_of_times() {
+        let frame = [b"data: ".as_slice(), &vec![b'x'; PREFIX_CAP - 10], b"\r\n\r\n"].concat();
+        let mut inspector = Inspector::default();
+        for byte in &frame { inspector.feed(std::slice::from_ref(byte), PREFIX_CAP); }
+        assert_eq!(inspector.decision, Some(Decision::Continue));
+        assert!(inspector.scanned_bytes <= frame.len() * 3,
+            "fragmented scan revisited {} bytes for {} input bytes", inspector.scanned_bytes, frame.len());
+    }
+
+    #[test]
+    fn coalesced_safe_frames_keep_mixed_delimiters_and_incomplete_eof_exact() {
+        let mut wire = Vec::new();
+        for ending in ["\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n"].into_iter().cycle().take(256) {
+            wire.extend_from_slice(format!("data: {{\"type\":\"response.created\"}}{ending}").as_bytes());
+        }
+        wire.extend_from_slice(b"event: error\ndata: {\"code\":\"upstream_error\"}\n\n");
+        for width in [1, 2, 3, 31, wire.len()] {
+            let mut inspector = Inspector::default();
+            for chunk in wire.chunks(width) { assert_eq!(inspector.feed(chunk, PREFIX_CAP), None); }
+            assert_eq!(inspector.finish(), Decision::ErrorOnly, "width={width}");
+            assert_eq!(inspector.feed(b"\r", PREFIX_CAP), None);
+            assert_eq!(inspector.finish(), Decision::Continue, "incomplete tail width={width}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_replay_preserves_chunks_and_errors_not_just_concatenated_bytes() {
+        use crate::upstream::UpstreamError;
+        let prefix = vec![Bytes::new(), Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n"), Bytes::new()];
+        let tail = Bytes::from_static(b"untouched-tail");
+        let mut body = BodyStream::from_test_chunks(vec![tail.clone()]);
+        body.prepend_buffered(prefix.clone(), Some(UpstreamError::Connect(std::io::Error::other("authored preflight error"))));
+        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_secs(1)).await, Decision::Continue);
+        for expected in prefix { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(matches!(body.next().await, Some(Err(UpstreamError::Connect(message))) if message.to_string() == "authored preflight error"));
+        assert_eq!(body.next().await.unwrap().unwrap(), tail);
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn buffered_replay_keeps_empty_chunks_json_shapes_caps_and_errors_exact() {
+        use crate::upstream::UpstreamError;
+        for source in [br#"{"error":{"code":"session_expired"}}"#.as_slice(), b"null", b"", b"{", br#"{"n":1e999}"#, br#"{"s":"\ud800"}"#] {
+            for width in [1, 7, source.len().max(1)] {
+                let mut chunks = vec![Bytes::new()];
+                chunks.extend(source.chunks(width).map(Bytes::copy_from_slice));
+                chunks.push(Bytes::new());
+                for cap in [0, source.len().saturating_sub(1), source.len(), source.len() + 1] {
+                    let mut body = BodyStream::from_test_chunks(chunks.clone());
+                    let result = peek_buffered(&mut body, cap, Duration::from_secs(1)).await;
+                    let complete = source.len() <= cap;
+                    assert_eq!((result.complete, result.timed_out), (complete, false));
+                    assert_eq!(result.value, complete.then(|| serde_json::from_slice::<Value>(source).ok()).flatten());
+                    for expected in &chunks { assert_eq!(&body.next().await.unwrap().unwrap(), expected); }
+                    assert!(body.next().await.is_none());
+                }
+            }
+        }
+        let chunks = vec![Bytes::new(), Bytes::from_static(b"{\"error\":"), Bytes::new()];
+        let tail = Bytes::from_static(b"remaining");
+        let mut body = BodyStream::from_test_chunks(vec![tail.clone()]);
+        body.prepend_buffered(chunks.clone(), Some(UpstreamError::Connect(std::io::Error::other("authored buffered error"))));
+        let result = peek_buffered(&mut body, 1024, Duration::from_secs(1)).await;
+        assert!(!result.complete && !result.timed_out && result.value.is_none());
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(matches!(body.next().await, Some(Err(UpstreamError::Connect(message))) if message.to_string() == "authored buffered error"));
+        assert_eq!(body.next().await.unwrap().unwrap(), tail);
+    }
+
+    #[tokio::test]
+    async fn streaming_cap_ownership_restores_overshooting_chunks_and_unread_tail() {
+        let ordinary = Bytes::from_static(b"event: error\ndata: {\"code\":\"upstream_error\"}\n\n");
+        for cap in [0, 1, ordinary.len() - 1, ordinary.len(), ordinary.len() + 1] {
+            let chunks = vec![Bytes::new(), ordinary.clone(), Bytes::new()];
+            let mut body = BodyStream::from_test_chunks(chunks.clone());
+            let result = peek_stream(&mut body, cap, Duration::from_secs(1)).await;
+            assert_eq!(result, if cap <= ordinary.len() { Decision::PrefixLimit } else { Decision::ErrorOnly });
+            for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+            assert!(body.next().await.is_none());
+        }
+        let over = Bytes::from(vec![b'x'; PREFIX_CAP + 64]);
+        let chunks = vec![over, Bytes::from_static(b"unread-tail")];
+        let mut body = BodyStream::from_test_chunks(chunks.clone());
+        assert_eq!(peek_stream(&mut body, usize::MAX, Duration::from_secs(1)).await, Decision::PrefixLimit);
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+    }
+
+
+    // In-memory H2 only: exercise real BodyStream Pending/EOF behavior without
+    // sockets, ambient homes, provider traffic, or transport test overrides.
+    async fn pending_h2_body(chunks: Vec<Bytes>) -> (BodyStream, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (_, mut respond) = connection.accept().await.unwrap().unwrap();
+            let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+            for chunk in chunks { send.send_data(chunk, false).unwrap(); }
+            // Keep polling the H2 connection so headers/data actually progress.
+            tokio::select! {
+                _ = finished => {},
+                request = connection.accept() => panic!("unexpected authored H2 request: {}", request.is_some()),
+            }
+            send.send_trailers(http::HeaderMap::new()).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move { let _ = connection.await; });
+        let (response, _) = client.send_request(http::Request::new(()), true).unwrap();
+        let response = response.await.unwrap();
+        drop(client);
+        let body = BodyStream::new(response.into_body(), std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1)), 0);
+        (body, finish, driver)
+    }
+
+    #[tokio::test]
+    async fn timeout_never_proves_error_only_or_loses_received_chunks() {
+        let chunks = vec![Bytes::from_static(b"event: error\ndata: {\"code\":\"upstream_error\"}\n\n")];
+        let (mut body, finish, driver) = pending_h2_body(chunks.clone()).await;
+        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_millis(10)).await, Decision::TimedOut);
+        finish.send(()).unwrap();
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(body.next().await.is_none());
+        drop(body);
+        driver.await.unwrap();
+
+        let chunks = vec![Bytes::from_static(b"{\"error\":"), Bytes::from_static(b"{\"code\":\"session_expired\"}}")];
+        let (mut body, finish, driver) = pending_h2_body(chunks.clone()).await;
+        let result = peek_buffered(&mut body, 1024, Duration::from_millis(10)).await;
+        assert!(!result.complete && result.timed_out && result.value.is_none());
+        finish.send(()).unwrap();
+        for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
+        assert!(body.next().await.is_none());
+        drop(body);
+        driver.await.unwrap();
+    }
+
 }
