@@ -636,8 +636,13 @@ fn is_stage(s: &str) -> bool {
 }
 fn json_hash(v: &Value) -> Result<String, String> {
     validate_value(v, CHECKPOINT_DECODED, 0)?;
-    serialized_hash(v, CHECKPOINT_DECODED)
+    let mut writer = BoundedVec { bytes: Vec::new(), limit: CHECKPOINT_DECODED };
+    serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
+    Ok(super::digest(&writer.bytes))
 }
+// Release-dependency A/B rejected the stream's CPU cost on escaped/many-node
+// JSON. Keep the exact alternative only for bounded regression/probe coverage.
+#[cfg(test)]
 fn serialized_hash(v: &impl Serialize, limit: usize) -> Result<String, String> {
     let mut writer = BoundedDigest::new(limit);
     serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
