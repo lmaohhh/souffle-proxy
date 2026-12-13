@@ -5,6 +5,7 @@ use super::{digest, identity::{Js, OriginalInput}, RawMap};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn canceled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
@@ -811,10 +812,173 @@ fn render_items(items: &[Item]) -> Result<Box<RawValue>, String> {
 const CACHE_ENTRIES: usize = 64;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_TTL: u64 = 86_400_000;
+
+// Evict against the full logical windows. Sharing is only a storage detail:
+// even a run of identical blocks must not buy more cache entries or change TTL.
+// All strong references are private to one History and inspected under its lock.
+const BLOCK_BYTES: usize = 32 * 1024;
+const MIN_SHARED: usize = 4096;
+enum Segment {
+    Raw(Box<RawValue>),
+    Split(Box<[Arc<[u8]>]>),
+}
+impl Segment {
+    fn first(&self) -> &[u8] {
+        match self {
+            Self::Raw(raw) => prefix(raw),
+            Self::Split(parts) => &parts[0],
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(raw) => raw.get().len(),
+            Self::Split(parts) => {
+                (parts.len() - 1) * BLOCK_BYTES + parts.last().map_or(0, |p| p.len())
+            }
+        }
+    }
+    fn copy_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Raw(raw) => raw.get().as_bytes().to_vec(),
+            Self::Split(parts) => {
+                let mut bytes = Vec::with_capacity(self.len());
+                for part in parts {
+                    bytes.extend_from_slice(part);
+                }
+                bytes
+            }
+        }
+    }
+    fn decode(&self) -> Result<Box<RawValue>, String> {
+        match self {
+            Self::Raw(raw) => Ok(raw.clone()),
+            Self::Split(_) => decode_bytes(self.copy_bytes()),
+        }
+    }
+    fn storage_bound(&self) -> usize {
+        match self {
+            Self::Raw(raw) => raw.get().len() + 16,
+            Self::Split(parts) => {
+                16 + parts
+                    .iter()
+                    .map(|block| {
+                        // Every owner pays the full pointer and header/padding allowance;
+                        // counting at least half the payload per owner covers each block.
+                        let bytes = if Arc::strong_count(block) > 1 {
+                            block.len().div_ceil(2)
+                        } else {
+                            block.len()
+                        };
+                        bytes + std::mem::size_of::<Arc<[u8]>>() + 32
+                    })
+                    .sum::<usize>()
+            }
+        }
+    }
+}
+fn prefix(raw: &RawValue) -> &[u8] {
+    let b = raw.get().as_bytes();
+    &b[..b.len().min(BLOCK_BYTES)]
+}
+fn decode_bytes(bytes: Vec<u8>) -> Result<Box<RawValue>, String> {
+    let text = String::from_utf8(bytes).map_err(|_| "invalid cached UTF-8")?;
+    RawValue::from_string(text).map_err(|_| "invalid cached JSON".into())
+}
+enum Window {
+    Plain(Box<[Box<RawValue>]>),
+    Packed(Box<[Segment]>),
+    Flat(Box<[Box<[u8]>]>),
+}
+const _: () = assert!(std::mem::size_of::<Window>() == std::mem::size_of::<Vec<Box<RawValue>>>());
+impl Window {
+    fn plain(values: Vec<Box<RawValue>>) -> Self {
+        Self::Plain(values.into_boxed_slice())
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(a) => a.len(),
+            Self::Packed(a) => a.len(),
+            Self::Flat(a) => a.len(),
+        }
+    }
+    fn raw_len(&self) -> usize {
+        match self {
+            Self::Plain(a) => a.iter().map(|v| v.get().len()).sum(),
+            Self::Packed(a) => a.iter().map(Segment::len).sum(),
+            Self::Flat(a) => a.iter().map(|v| v.len()).sum(),
+        }
+    }
+    fn original_cost(&self) -> usize {
+        self.raw_len() + self.len() * (std::mem::size_of::<Box<RawValue>>() + 16)
+    }
+    fn decode(&self, i: usize) -> Result<Box<RawValue>, String> {
+        match self {
+            Self::Plain(a) => Ok(a[i].clone()),
+            Self::Packed(a) => a[i].decode(),
+            Self::Flat(a) => decode_bytes(a[i].to_vec()),
+        }
+    }
+    fn pack(&mut self, base: Option<&[Segment]>) {
+        let Self::Plain(plain) = self else { return };
+        let a = std::mem::take(plain).into_vec();
+        *self = Self::Packed(
+            a.into_iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    let value = raw.get().as_bytes();
+                    if value.len() < MIN_SHARED {
+                        return Segment::Raw(raw);
+                    }
+                    let prior = match base.and_then(|b| b.get(i)) {
+                        Some(Segment::Split(s)) => s.as_ref(),
+                        _ => &[],
+                    };
+                    Segment::Split(
+                        value
+                            .chunks(BLOCK_BYTES)
+                            .enumerate()
+                            .map(|(j, b)| match prior.get(j) {
+                                Some(old) if old.as_ref() == b => Arc::clone(old),
+                                _ => Arc::<[u8]>::from(b),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
+    }
+    fn share(&mut self, prior: &mut Self) {
+        let Self::Plain(current) = self else { return };
+        if !current.iter().enumerate().any(|(i, item)| {
+            let b = prefix(item);
+            b.len() >= MIN_SHARED
+                && match prior {
+                    Self::Plain(p) => p.get(i).is_some_and(|v| prefix(v) == b),
+                    Self::Packed(p) => p.get(i).is_some_and(|v| v.first() == b),
+                    Self::Flat(_) => false,
+                }
+        }) {
+            return;
+        }
+        prior.pack(None);
+        if let Self::Packed(p) = prior {
+            self.pack(Some(p))
+        }
+    }
+    fn flatten(&mut self) {
+        if let Self::Packed(a) = self {
+            *self = Self::Flat(
+                a.iter()
+                    .map(|v| v.copy_bytes().into_boxed_slice())
+                    .collect(),
+            );
+        }
+    }
+}
 struct CacheEntry {
     scope: String,
     source: Vec<String>,
-    window: Vec<Box<RawValue>>,
+    window: Window,
     native_indices: Vec<Option<usize>>,
     // Stable JS hash matches the source; exact raw digest also guards the RAM
     // window. Native items rebind to this request's raw source on each match.
@@ -844,12 +1008,7 @@ impl CacheEntry {
             + self.raw_hash.capacity()
             + self.source.capacity() * std::mem::size_of::<String>()
             + self.source.iter().map(|s| s.capacity() + 16).sum::<usize>()
-            + self.window.capacity() * std::mem::size_of::<Box<RawValue>>()
-            + self
-                .window
-                .iter()
-                .map(|raw| raw.get().len() + 16)
-                .sum::<usize>()
+            + self.window.original_cost()
             + self.native_indices.capacity() * std::mem::size_of::<Option<usize>>()
             + 64
     }
@@ -994,34 +1153,49 @@ impl History {
             // cache entry leaves items unchanged but needs a new final proof.
             rebound_raw = None;
             let entry = &self.entries[index];
-            let cached = entry
-                .window
-                .iter()
-                .cloned()
-                .map(Item::new)
+            let mut cached = (0..entry.window.len())
+                .map(|i| entry.window.decode(i).and_then(Item::new))
                 .collect::<Result<Vec<_>, _>>()?;
-            if window_hash(&cached) != entry.window_hash
-                || digest(render_items(&cached)?.get().as_bytes()) != entry.raw_hash
-            {
+            let verified = if window_hash(&cached) == entry.window_hash {
+                Some(render_items(&cached)?)
+            } else {
+                None
+            };
+            let Some(verified) =
+                verified.filter(|raw| digest(raw.get().as_bytes()) == entry.raw_hash)
+            else {
                 canceled(cancel)?;
                 self.entries.remove(index);
                 continue;
+            };
+            // Fingerprints alone cannot prove raw equality (e.g. rounded numbers
+            // or duplicate members). A suffix also needs its own aggregate check.
+            let mut exact = items.len() == entry.source.len();
+            let indices = entry.native_indices.iter().flatten();
+            let ordered = indices.clone().zip(indices.skip(1)).all(|(a, b)| a < b);
+            for (slot, native) in cached.iter_mut().zip(&entry.native_indices) {
+                if let Some(i) = *native {
+                    exact = exact && slot.raw.get() == items[i].raw.get();
+                    // Normal folds map each native once, in source order. Keep
+                    // clone semantics even for repeated or unordered bindings.
+                    if ordered {
+                        std::mem::swap(slot, &mut items[i]);
+                    } else {
+                        *slot = items[i].clone();
+                    }
+                }
             }
-            let mut window = Vec::with_capacity(cached.len() + items.len() - entry.source.len());
-            for (item, native) in cached.into_iter().zip(&entry.native_indices) {
-                window.push(match native {
-                    Some(i) => items[*i].clone(),
-                    None => item,
-                });
-            }
-            window.extend_from_slice(&items[entry.source.len()..]);
-            if window.len() > MAX_ITEMS {
+            cached.extend(items.into_iter().skip(entry.source.len()));
+            if cached.len() > MAX_ITEMS {
                 return Err("cached history exceeds item bound".into());
             }
-            // Keep exactly this generation's whole-consumer proof/result.
-            // Cached archives can expand bytes even while reducing item count.
-            rebound_raw = Some(render_items(&window)?);
-            items = window;
+            rebound_raw = Some(if exact {
+                verified
+            } else {
+                drop(verified);
+                render_items(&cached)?
+            });
+            items = cached;
             reused = true;
         }
         for (index, item) in items.iter_mut().enumerate() {
@@ -1043,13 +1217,15 @@ impl History {
         };
         // Publication to body and insertion are after every fallible bound/check.
         // Invalid/oversize transformations leave the caller's body unchanged.
-        let pending = if fresh.is_some() && window.len() < items.len() {
+        let pending = if let Some(window) = fresh.filter(|w| w.len() < items.len()) {
             let mut entry = CacheEntry {
                 scope: scope.to_string(),
                 source: items.iter().map(Item::fingerprint).collect(),
-                window: window.iter().map(|item| item.raw.clone()).collect(),
                 native_indices: window.iter().map(|item| item.native_index).collect(),
-                window_hash: window_hash(window),
+                window_hash: window_hash(&window),
+                // The render owns the outgoing bytes. Move the independent raw
+                // boxes into the cache rather than cloning the entire window.
+                window: Window::plain(window.into_iter().map(|item| item.raw).collect()),
                 raw_hash: digest(raw.get().as_bytes()),
                 created: now,
                 charged: 0,
@@ -1059,6 +1235,7 @@ impl History {
         } else {
             None
         };
+        drop(items);
         #[cfg(test)]
         if let Some(hook) = self.before_publish {
             hook(cancel);
@@ -1082,6 +1259,39 @@ impl History {
                 > CACHE_BYTES
         {
             self.entries.pop();
+        }
+        // Eviction has already decided the survivors. Do not let a
+        // storage choice change which prefix can be selected next time.
+        if let Some((current, rest)) = self.entries.split_first_mut() {
+            if let Some(last) = rest.iter_mut().find(|x| x.scope == current.scope) {
+                current.window.share(&mut last.window);
+            }
+        }
+        self.bound_storage();
+    }
+    fn storage_bound(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<CacheEntry>()
+            + self
+                .entries
+                .iter()
+                .map(|e| {
+                    if let Window::Packed(a) = &e.window {
+                        e.charged - e.window.original_cost()
+                            + std::mem::size_of_val(a.as_ref())
+                            + a.iter().map(Segment::storage_bound).sum::<usize>()
+                    } else {
+                        e.charged
+                    }
+                })
+                .sum::<usize>()
+    }
+    fn bound_storage(&mut self) {
+        // Removing a window never increases actual retained bytes. Recheck
+        // when adding one; if blocks no longer pay, revert without eviction.
+        if self.storage_bound() > CACHE_BYTES {
+            for e in &mut self.entries {
+                e.window.flatten()
+            }
         }
     }
 }
@@ -1150,6 +1360,155 @@ fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String
     Ok(Some(out))
 }
 #[cfg(test)]
+mod storage_edges {
+    use super::*;
+    fn slot(scope: &str, raw: Box<RawValue>) -> CacheEntry {
+        // Storage only; not a valid source proof for a cache lookup.
+        let mut e = CacheEntry {
+            scope: scope.into(),
+            source: vec!["a".repeat(64), "b".repeat(64)],
+            window: Window::plain(vec![raw]),
+            native_indices: vec![None],
+            window_hash: "d".repeat(64),
+            raw_hash: "e".repeat(64),
+            created: 10,
+            charged: 0,
+        };
+        e.charged = e.charge();
+        e
+    }
+    fn text(n: usize, prefix: char, tail: char) -> Box<RawValue> {
+        let mut s = String::with_capacity(n);
+        s.push('"');
+        s.extend(std::iter::repeat_n(prefix, BLOCK_BYTES - 1));
+        s.extend(std::iter::repeat_n(tail, n - BLOCK_BYTES - 1));
+        s.push('"');
+        RawValue::from_string(s).unwrap()
+    }
+    #[test]
+    fn exactly_one_shared_block_near_limit_flattens_without_eviction() {
+        let mut h = History::new();
+        h.entries.reserve_exact(2);
+        let overhead = slot("scope", RawValue::from_string("\"\"".into()).unwrap()).charged - 2;
+        let n = (CACHE_BYTES
+            - std::mem::size_of::<CacheEntry>() * h.entries.capacity()
+            - 2 * overhead
+            - 1024)
+            / 2;
+        let old = text(n, 'p', 'a');
+        let new = text(n, 'p', 'b');
+        let expected = [
+            crate::codex::digest(new.get().as_bytes()),
+            crate::codex::digest(old.get().as_bytes()),
+        ];
+        h.insert_cache(slot("scope", old));
+        assert!(matches!(h.entries[0].window, Window::Plain(_)));
+        h.insert_cache(slot("scope", new));
+        assert_eq!(h.entries.len(), 2);
+        let charged = h.entries.capacity() * std::mem::size_of::<CacheEntry>()
+            + h.entries.iter().map(|e| e.charged).sum::<usize>();
+        assert_eq!(
+            h.entries.iter().map(|e| e.window.raw_len()).sum::<usize>(),
+            2 * n
+        );
+        assert!((1024..=1025).contains(&(CACHE_BYTES - charged)));
+        assert!(h
+            .entries
+            .iter()
+            .all(|e| matches!(e.window, Window::Flat(_))));
+        assert!(h.storage_bound() <= CACHE_BYTES);
+        for (e, hash) in h.entries.iter().zip(expected) {
+            assert_eq!(
+                crate::codex::digest(e.window.decode(0).unwrap().get().as_bytes()),
+                hash
+            );
+        }
+    }
+    #[test]
+    fn unequal_first_block_or_scope_does_not_pack() {
+        let mut h = History::new();
+        for (s, p) in [("first", 'a'), ("second", 'a'), ("first", 'b')] {
+            h.insert_cache(slot(s, text(2 * BLOCK_BYTES, p, 'z')));
+        }
+        assert_eq!(h.entries.len(), 3);
+        assert!(h
+            .entries
+            .iter()
+            .all(|e| matches!(e.window, Window::Plain(_))));
+    }
+    #[test]
+    fn eviction_rechecks_storage_even_when_new_scope_cannot_share() {
+        let mut h = History::new();
+        h.entries.reserve_exact(3);
+        let common = "z".repeat(1024 * 1024);
+        let make = |suffix: &str, spelling: &str| -> RawMap {
+            serde_json::from_str(&format!(
+                r#"{{"input":[{{"role":"assistant","content":"{common}"}},{{"role":"assistant","content":"{suffix}"}},{{"role":"user","content":"keep","n":{spelling}}}]}}"#
+            )).unwrap()
+        };
+        for suffix in ["older", "newer"] {
+            let mut body = make(suffix, "1");
+            assert!(h.transform(&mut body, "scope", 10).unwrap());
+        }
+        assert_eq!(h.entries.len(), 2);
+        let survivor = &h.entries[0];
+        let Window::Packed(packed) = &survivor.window else {
+            panic!("expected shared archive")
+        };
+        let Segment::Split(parts) = &packed[0] else {
+            panic!("expected split archive")
+        };
+        assert_eq!(Arc::strong_count(&parts[0]), 2);
+        // Evict only the oldest entry. The remaining unshared block headers
+        // now cost more than the original flat window's 512 bytes of slack.
+        let slots = std::mem::size_of::<CacheEntry>() * h.entries.capacity();
+        let overhead = slot("other", RawValue::from_string("\"\"".into()).unwrap()).charged - 2;
+        let n = CACHE_BYTES - slots - survivor.charged - overhead - 512;
+        h.insert_cache(slot("other", text(n, 'a', 'b')));
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(h.entries[0].scope, "other");
+        assert_eq!(h.entries[1].scope, "scope");
+        assert!(matches!(h.entries[1].window, Window::Flat(_)));
+        assert_eq!(h.storage_bound(), CACHE_BYTES - 512);
+        let mut warm = make("newer", "1.0");
+        let mut cold = warm.clone();
+        assert!(History::new().transform(&mut cold, "scope", 11).unwrap());
+        assert!(h.transform(&mut warm, "scope", 11).unwrap());
+        assert_eq!(warm["input"].get(), cold["input"].get());
+        assert!(warm["input"].get().contains(r#""n":1.0"#));
+        assert!(matches!(h.entries[1].window, Window::Flat(_)));
+    }
+    #[test]
+    fn multibyte_split_arbitrary_raw_and_last_owner() {
+        let mut h = History::new();
+        let wire = |x: u8| {
+            format!(
+                r#"{{"s":"{}🌿","x":1,"x":2,"huge":9007199254740993,"escaped":"\ud800","v":{x}}}"#,
+                "x".repeat(BLOCK_BYTES - 7)
+            )
+        };
+        for i in [1, 2] {
+            let s = wire(i);
+            assert!(!s.is_char_boundary(BLOCK_BYTES));
+            h.insert_cache(slot("s", RawValue::from_string(s).unwrap()));
+        }
+        let Window::Packed(first) = &h.entries[0].window else {
+            panic!("not packed")
+        };
+        let Segment::Split(p) = &first[0] else {
+            panic!("not split")
+        };
+        assert_eq!(Arc::strong_count(&p[0]), 2);
+        assert_eq!(Arc::strong_count(&p[1]), 1);
+        assert_eq!(h.entries[1].window.decode(0).unwrap().get(), wire(1));
+        h.entries.pop();
+        assert_eq!(h.entries[0].window.decode(0).unwrap().get(), wire(2));
+        h.entries[0].window.flatten();
+        assert_eq!(h.entries[0].window.decode(0).unwrap().get(), wire(2));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1214,7 +1573,7 @@ mod tests {
             let window = items[1..].to_vec();
             planner.entries.push(CacheEntry {
                 scope: "s".into(), source: items.iter().map(Item::fingerprint).collect(),
-                window: window.iter().map(|item| item.raw.clone()).collect(),
+                window: Window::plain(window.iter().map(|item| item.raw.clone()).collect()),
                 native_indices: (1..items.len()).map(Some).collect(),
                 window_hash: window_hash(&window),
                 raw_hash: digest(render_items(&window).unwrap().get().as_bytes()),
@@ -1350,8 +1709,11 @@ mod tests {
         let mut warm = source;
         assert_eq!(planner.transform(&mut warm, "s", 2), Ok(true));
         assert_eq!(warm["input"].get(), expected);
-        assert_eq!(RENDER_WORK.with(|work| work.get()), 2,
-            "one cached integrity render plus one rebound consumer proof; no final duplicate");
+        assert_eq!(
+            RENDER_WORK.with(|work| work.get()),
+            1,
+            "on exact replay the cached integrity render already proves the current bytes"
+        );
     }
 
     #[test]
@@ -1528,7 +1890,7 @@ mod tests {
             let entry = CacheEntry {
                 scope: "chain".into(),
                 source: items.iter().map(Item::fingerprint).collect(),
-                window: window.iter().map(|i| i.raw.clone()).collect(),
+                window: Window::plain(window.iter().map(|i| i.raw.clone()).collect()),
                 native_indices: (1..items.len()).map(Some).collect(),
                 window_hash: window_hash(&window),
                 raw_hash: digest(render_items(&window).unwrap().get().as_bytes()),
@@ -1558,7 +1920,8 @@ mod tests {
             assert!(planner.transform(&mut body, "s", 1).unwrap());
         }
         assert_eq!(planner.entries.len(), CACHE_ENTRIES);
-        let oldest = planner.entries.last().unwrap().window[0].get();
+        let bytes = planner.entries.last().unwrap().window.decode(0).unwrap();
+        let oldest = bytes.get();
         assert!(oldest.contains("a1"));
         let count = planner.entries.len();
         let mut noop: RawMap =
@@ -1680,6 +2043,36 @@ mod tests {
         }
     }
     #[test]
+    fn overlapping_large_archives_keep_distinct_raw_replays() {
+        let mut planner = History::new();
+        let common = "a".repeat(96 * 1024);
+        let make = |suffix: &str| -> RawMap {
+            serde_json::from_str(&format!(
+                r#"{{"input":[{{"role":"assistant","content":"{common}"}},{{"role":"assistant","content":"{suffix}"}},{{"role":"user","content":"keep"}}]}}"#
+            )).unwrap()
+        };
+        let mut oracle = Vec::new();
+        for suffix in ["first", "second", "third"] {
+            let mut body = make(suffix);
+            assert!(History::new().transform(&mut body, "one", 1).unwrap());
+            oracle.push((suffix, body["input"].get().to_owned()));
+        }
+        for now in [1, 2] {
+            for (suffix, expected) in &oracle {
+                let mut body = make(suffix);
+                assert!(planner.transform(&mut body, "one", now).unwrap());
+                assert_eq!(body["input"].get(), expected);
+            }
+            assert_eq!(planner.entries.len(), oracle.len());
+            let logical: usize = planner.entries.iter().map(|e| e.charged).sum();
+            assert!(logical >= 3 * common.len());
+            assert!(
+                planner.storage_bound() < 2 * common.len(),
+                "the three suffixes must not each retain a full copy of the common archive"
+            );
+        }
+    }
+    #[test]
     fn cache_byte_cap_charges_source_and_allocations() {
         let mut planner = History::new();
         let mut b: RawMap = serde_json::from_str(
@@ -1695,7 +2088,7 @@ mod tests {
             let mut entry = CacheEntry {
                 scope: format!("{index:064x}"),
                 source: seed.source.clone(),
-                window: vec![large.clone()],
+                window: Window::plain(vec![large.clone()]),
                 native_indices: vec![None],
                 window_hash: seed.window_hash.clone(),
                 raw_hash: seed.raw_hash.clone(),
