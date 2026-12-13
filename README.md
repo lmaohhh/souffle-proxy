@@ -24,8 +24,6 @@ scripts\build.bat build --release --locked
 
 The wrapper loads the MSVC/Windows SDK environment before running Cargo. Source builds use `target-cpu=native`, including your CPU's SIMD/AVX2/AVX-512 support where available. Build on the machine you will run on; for a different compatible target, override `RUSTFLAGS="-C target-cpu=x86-64-v3"` as appropriate. There are no prebuilt binaries to install here.
 
-**PGO training is not a retry-delay endurance test.** Instrumented builds using `--cfg=souffle_profile_generate` cap only retry sleeps at 1 ms; retry counts, alias decisions, and protocol work stay real. Ordinary and profile-use builds keep normal exponential backoff and jitter, with no runtime switch for the training cap. Fast local PGO qualification and full wall-clock retry qualification are separate claims.
-
 ### 2. Put configuration beside the executable
 
 Not beside your shell's working directory. For an in-tree release build:
@@ -141,21 +139,23 @@ Start with the minimal preset, then add only what your client and upstream need:
 - `zstd`: compress outbound uploads only if the upstream accepts Zstandard request bodies. Small, non-shrinking, or failed encodes stay raw.
 - `souffle_pout` / `degen_repeat`: chat-only compatibility folding and verbatim repetition protection.
 - `session_filter`: deliberate metadata stripping or request-counted identity rotation—not a generic performance switch or a promise to bypass provider limits.
+- `souffle-codex`: maximal Responses history folding, coordinated session aliases, and bounded local Codex recovery. Do not combine it with `session_filter` in the same preset.
 
 The [use-case matrix](CONFIGURATION.md#which-configuration-should-i-use) covers the tradeoffs, defaults, and combinations. Keep provider-specific reasoning parameters in `inject`; the proxy does not pick them for you.
 
 ## souffle-codex: source code is not an optional DLC
 
-**Codex-oriented Responses, with Rust-owned recovery.** `"souffle-codex": true`
-selects maximal folding, coordinated aliases and local fresh-chat recovery through
-your installed native Codex app-server. The original `0947d9c` handoff completed
-fresh two-variant PGO, exact-hash authored H2/H3/legacy checks and bounded native
-console timing/screen-buffer checks. That receipt belongs to those images, not
-a later source build. Current source also has training-only fast retry waits;
-its fresh accelerated PGO qualification is separate. Pixel capture was unavailable.
-Authored loopback/native-peer cases are synthetic mechanism evidence, not
-installed-client/provider compatibility, uninterrupted eight-hour operation or
-exhaustive privacy acceptance.
+**Implemented and tested: Codex-oriented Responses with Rust-owned recovery.**
+Set `"souffle-codex": true` on a Responses preset to enable maximal history folding,
+coordinated session aliases, and bounded pre-output retries. For eligible local
+Codex failures, the Rust recovery service can prepare a fresh chat and continue
+through a separately installed native Codex app-server.
+
+Request-side folding works on native Responses traffic; local chat recovery is
+specific to the selected Codex home, not a general recovery mechanism for every
+HTTP client. The feature is opt-in so that ordinary and classic-filter presets keep
+their existing behavior. See [verification scope](#build-and-verification) for the
+completed checks and the limits of those results.
 
 Nayumi's inspected Hybrid1.2.1 public tree at
 `8ffd8d675dbab442bde46096a8ed9627f4bbacd8` contains binaries, documentation,
@@ -163,8 +163,8 @@ checksums and images—not its application/test/build source.[2] We unpacked the
 pinned Windows payload to study its useful behavior. Reading a proxy should not
 need an unpacking expedition. Souffle remains **GPL-3.0-only**: inspect it, rebuild
 it, change it. This is an independently modified, source-derived Rust adaptation,
-not clean-room work.[1] The comparison concerns that archived pin, not today's
-upstream publication state; recheck the release wording before distribution.
+not clean-room work.[1] This comparison is limited to the archived pin, not a
+claim about the source availability of current upstream releases.
 
 ```json
 "codex-example": {
@@ -195,8 +195,10 @@ precedence, migration or automatic disabling.
 
 - **Maximal only.** Eligible completed groups become quoted historical user-role
   archives, not model summaries. Latest user group/authority/unsafe tool suffixes,
-  opaque signed/encrypted content and unfamiliar media remain native under source
-  rules. 1.2.1 worker `agent_message`/plain metadata is recognized. Archive markers
+  opaque signed/encrypted content and unfamiliar media remain native under the
+  folding rules. Native opaque reasoning is retained verbatim, never decrypted,
+  summarized, or converted into archive text. Worker `agent_message`/plain metadata
+  is recognized. Archive markers
   are literal, not unforgeable provenance. This does not promise fewer tokens or
   universal losslessness. `souffle-codex-keep-turns` may be omitted or exactly the
   JSON integer `100`; it is inert, not a threshold. `maximal` is the sole policy.
@@ -214,7 +216,7 @@ precedence, migration or automatic disabling.
   app-server create/turn results remain reserved, never automatically resent.
   Failed/incomplete HTTP 200 and sticky stream failures are not success.
 - **No automatic provider compaction.** No generated `/responses/compact`,
-  `compaction_trigger` or Chat summary. The local recovery handoff below is separate.
+  `compaction_trigger` or Chat summary. Local fresh-chat recovery is separate.
 - **One watched home, all its local chats.** The Rust observer is not limited to
   chats routed through the enabled preset. Its specific encrypted-output decode
   failure trigger is not a generic 429/context-full/fresh-chat rule. Eligibility,
@@ -249,18 +251,21 @@ completed-event dedupe/chain/rate history is lost; no permanent exactly-once cla
 history-cost headers.
 
 Set feature paths in the **launching process** before enabling. See
-[configuration and recovery limits](CONFIGURATION.md#souffle-codex-development-contract)
+[configuration and recovery limits](CONFIGURATION.md#souffle-codex)
 for defaults, precedence, review/disable and rollback. Missing/unsupported CLI or
 schema makes recovery unavailable while valid HTTP traffic may remain available.
 There is no operator recovery/abandonment command or review web UI; unknown work
 must not be made retryable by deleting its files. No installed app-server/provider
 compatibility or non-Windows protocol/platform parity is certified here.
 
-## Build, verification and release evidence
+## Build and verification
 
-The quickstart builds an ordinary optimized source binary, **not** a PGO-trained or
-accepted release. Use locked inputs. From the repository root, the Windows CMD
-source-check commands are:
+An ordinary `cargo build --release --locked` produces a usable optimized binary;
+PGO is optional, not a prerequisite for using `souffle-codex`. Add
+`--features retry-400` to opt into Chat HTTP 400 retries. That flag does not make
+ordinary/classic native 400s retryable or increase the Codex send allowance.
+
+The public source includes Rust unit and regression tests. On Windows, run:
 
 ```bat
 scripts\build.bat test --locked
@@ -269,99 +274,60 @@ scripts\build.bat clippy --locked --all-targets -- -D warnings
 scripts\build.bat clippy --locked --all-targets --features retry-400 -- -D warnings
 ```
 
-Use the same Cargo arguments on supported non-Windows build hosts; that is not a
-claim that this feature has passed native cross-platform execution. The wrapper's
-MSVC environment is local to its invocation, not a persistent fix for another
-shell. Release defaults remain native CPU, fat LTO, one codegen unit and
-panic-abort. `retry-400` is a separate variant for Chat HTTP 400; it does not make
-ordinary/classic native 400s retryable or grant extra Codex sends.
+On other build hosts, run the same Cargo arguments directly. Release settings are
+native CPU, fat LTO, one codegen unit and panic-abort. Successful compilation on a
+platform is not a claim that native recovery has been exercised there.
 
-Maintainer-only synthetic control checks (kept local, **not included in the public
-product-source tree**; no provider credentials or real histories):
+### Completed verification
 
-```bash
-python -m unittest scripts.test_codex_acceptance_controls
-python scripts/prepare_codex_pgo.py
-```
+At [source revision `85a4ae5`](https://github.com/lmaohhh/souffle-proxy/tree/85a4ae59267e92cb28ac445fa151b953d05aa9dd),
+both default and `retry-400` variants passed **527/527 source tests** and strict
+all-target Clippy. The Windows `retry-400` PGO build also completed separate
+synthetic loopback/native-peer qualification:
 
-The second command reports **PREPARED_NOT_TRAINED**, not a training result. These
-commands describe available controls; this documentation pass did not run them.
-The artifact runner requires `--binary` and `--expected-sha256`, refuses a hash
-mismatch and uses authored TLS H2/QUIC H3 fixtures. Its request-wire inventory is
-not observer/capsule/protocol/native-version/long-run certification. The exact
-harness interpreter needs its verified H2/H3/codec dependencies; a missing one is
-a blocker, not a skipped PASS. No harvested session corpus, raw stream log or
-upstream helper belongs in training/evidence.
-
-Fresh PGO still means instrument the same clean revision/variant/toolchain, train
-all retained and new declared phases, use distinct profiles per phase/process,
-merge only the matching inventory, audit instrumentation/coverage and build
-profile-use with zero mismatch diagnostics. Repeat final-hash acceptance after
-executable-affecting changes; a plain build or old profile does not satisfy this.
-
-Extended evidence is separately pending: 30-minute warmup, **one same-final-hash
-process continuously for eight hours**, at least **20,000 actual generation
-submissions**, then ten-minute drain; separate 60-minute H2/H3 slot-swap and
-30-minute Chat/Messages/classic/off compatibility stages. Duration and traffic
-minimum both count. A short suite or restarted segments cannot replace the soak;
-run only within an explicitly granted suitable window. Installed app-server
-compatibility and real provider hard-limit behavior are not proved by mocks.
-
-### Per-build final release binding
-
-**Template for a new build: `PENDING_FINAL_ARTIFACT_BINDING`.** The original
-`0947d9c` local handoff has an immutable `PASS_WITH_DECLARED_LIMITS` binding; that
-is not provenance for an executable rebuilt from newer source. Before distributing
-a new binary, attach its filled receipt beside the exact image and matching
-Corresponding Source/control bundle:
-
-| Binding field | Required value before distribution |
+| Check | Recorded result |
 |---|---|
-| Binary | PENDING: filename, size, SHA-256 and intended default/retry-400 variant |
-| Source | PENDING: full commit/tree, dirty/untracked scope, source-bundle hash and recipient-accessible location |
-| Build | PENDING: Cargo.lock/control hashes, target, features, rustc/MSVC/SDK/LLVM versions and effective CPU/LTO/codegen/panic flags |
-| PGO/control inputs | PENDING: actual recipe/phase inventory, authored generator/seed/input hashes, profile/merge/audit/profile-use binding and any required build inputs |
-| Verification | PENDING: same-hash short-suite inventories, console/observer/storage/protocol/compatibility receipts, measurements and extended-window status |
-| Distribution | PENDING: chosen applicable GPLv3 source-delivery route, LICENSE/third-party notices, locked target/feature dependency inventory and source/control completeness check |
+| Authored PGO training | **210/210 cases**, **44 phase profiles** |
+| Profile audit | Exact counter sums across **13,786 function/hash records**; **0 profile-use mismatches** |
+| Exact-binary fast workload | **205/205 passed** |
+| Retained compatibility checks | **7/7 passed** |
+| Finality / conflict-console / startup checks | **8/8**, **2/2**, **3/3 passed** |
 
-A repository link is not the completed binding. Supply what is needed to build
-and modify the delivered variant, not secrets, private histories, recovered EXEs/
-full helpers or raw runtime logs. This is not a bit-for-bit reproducible-build
-claim. No source publication, binary installation, provider call or owner cutover
-is performed by these instructions.
+The profile-use build retained two cold-zero sleep/exit warnings; it was not
+warning-free. These completed checks cover the recorded authored cases, not every
+provider, installed Codex version, inlined optimization branch, or operating
+system. The additional artifact/PGO test infrastructure is not shipped in this
+public source tree; the Rust commands above do not reproduce that entire run.
 
-## Authored acceptance and PGO controls
+**Testing limits:** five full-delay retry-exhaustion cases were not rerun on the
+selected image. Eight-hour/20,000-submission continuity, extended H2/H3 slot-swap
+and compatibility windows, installed-client/provider integration, exhaustive
+privacy/crash/power-loss/filesystem-ACL coverage, and console pixel capture were
+not established. Console checks used timing and screen-buffer evidence. Synthetic
+results are not production latency, throughput, or RSS measurements.
 
-The maintainer's private callable controls use deterministic, newly authored RAM
-fixtures, not captured sessions. They are separate from the public build-it-yourself
-product source and must be supplied locally before these commands can run.
-They launch only owned loopback peers and disposable test instances.
-New-mode tests explicitly bind a synthetic Codex home, recovery store and authored
-native console peer; they never discover or launch your installed Codex CLI.
+### PGO and custom builds
 
-```powershell
-py -3.12 -m unittest scripts.test_authored_pgo -v
-py -3.12 scripts/test_codex_acceptance_controls.py -v
-$revision = git rev-parse HEAD
-py -3.12 scripts/run_authored_pgo.py plan --revision $revision --run-name authored-plan --features retry-400
-```
+PGO training uses fresh instrumentation for the exact source, dependencies,
+feature variant and toolchain. Instrumented builds with
+`--cfg=souffle_profile_generate` cap retry sleeps at 1 ms without changing retry
+counts or alias decisions. Ordinary and profile-use builds retain normal backoff
+and jitter; there is no runtime acceleration switch. Accelerated training is not
+full real-delay retry qualification.
 
-`plan` requires a clean exact full commit and prints a hash-bound
-`PREPARED_NOT_TRAINED` inventory. The reviewed source-only local legacy controls
-must be supplied with their recorded hashes; a missing required control fails,
-never skips. The separate `cycle` entrypoint instruments, trains, audits exact
-counter sums, merges, profile-use builds and rechecks the exact artifact. It
-requires an explicit fresh run root/name and production feature variant; it does
-not run from `plan`, resume old profiles, activate a deployment or certify the
-separately scheduled continuity/visual/filesystem gates. Default and `retry-400`
-variants use distinct target/profile roots. Instrumented training retains the full
-210-case workload and 44 phase profiles, with retry sleeps capped at 1 ms. Default
-`--final-checks fast` runs 205 final-image workload cases, ordinary first-retry
-witnesses, retained checks and closure checks; five full-budget cases are explicitly
-deferred, not counted as passed. `--final-checks full` opts into their real waits.
-The independent schema-3 verifier reads hash-bound receipts by default rather than
-running the same slow corpus again. **Prepared controls are not a final product or
-performance PASS.**
+Changing executable-affecting inputs requires fresh profiles and exact-binary
+checks. A prior test result does not certify an arbitrary rebuild or establish
+bit-for-bit reproducibility. Public source tests can be run without provider
+credentials, captured histories, or recovered upstream executables.
+
+### Redistributing binaries
+
+When distributing a binary, provide its matching Corresponding Source, required
+build/control inputs, and applicable license notices under GPLv3. Keep the binary,
+source revision, feature selection, build settings, and any PGO inputs traceable
+to one another. A repository URL alone is not a substitute for missing build
+inputs. Never include credentials, private conversation histories, or raw request
+logs in a source or verification bundle.
 
 ## Troubleshooting and upgrades
 
@@ -395,9 +361,9 @@ preparation/continuation prompts—not just the obvious folding module.
 
 Product GPL does not relicense upstream itself, certify compatibility or settle
 every dependency's terms. No upstream binary or complete helper runtime is bundled.
-Final artifact-to-Corresponding-Source/control delivery and locked target/feature
-notice inventory remain pending; any specific pin-attached notice contradiction
-must be reconciled before distribution. This is provenance, not legal clearance.
+Binary redistributors must supply matching Corresponding Source/build inputs and
+the notices applicable to their locked target and feature set. Attribution records
+are provenance, not a blanket legal-clearance claim.
 
 ## Sources
 

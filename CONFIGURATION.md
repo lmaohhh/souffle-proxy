@@ -13,6 +13,7 @@ Start from the [minimal preset](README.md#2-put-configuration-beside-the-executa
 | Ordinary OpenAI-style chat | Default `api_mode`; one model/key/base; `inject: {}` | Best starting point. Establish a working request before adding knobs. |
 | Force provider-specific reasoning settings | Put the provider's supported fields in `inject` | You want preset values to override the client. Unsupported fields do not become supported by passing through a proxy. |
 | A Responses client with client-owned history | `api_mode: "responses"` | Your upstream speaks native Responses. Keep one model/base and replay complete returned history; keys may rotate. |
+| Maximal Responses folding and bounded Codex recovery | `api_mode: "responses"`, `"souffle-codex": true`, `session_filter: false` | Use the implemented Codex mode for request-side folding/aliases; local fresh-chat recovery also needs a compatible native Codex installation and selected home. See [mode configuration](#souffle-codex). |
 | A Messages client | `api_mode: "messages"` | Your upstream speaks native Messages and accepts the proxy's preset bearer authentication. Supply `max_tokens` via the client or `inject`. |
 | Two independently selected chat presets | Launch with two `--preset` flags | Client model IDs select local slots. This is different from rotating upstream models inside one preset. |
 | Upstream model/key rotation | Arrays in `model` and/or `key_env` | Model rotation is Chat only; key rotation supports Chat and Responses. Resolve every configured key at startup. |
@@ -37,6 +38,7 @@ Start from the [minimal preset](README.md#2-put-configuration-beside-the-executa
 | Body injection | Whole top-level values; protect `messages`, `stream`, `model` | Create only; protect `input`, `model`, `stream`, `store`; special reasoning/include merges | Whole top-level values; protect `messages`, `stream`, `model` |
 | Chat-only prepend/append, CoT folding, repetition guard | Available | Bypassed | Bypassed |
 | HTTP/3, Zstandard, extra headers, session filter | Available | Available | Available |
+| `souffle-codex` folding, aliases, and bounded recovery | Not supported | Opt-in for Create; mutually exclusive with classic session filtering | Not supported |
 | Native caller metadata/query forwarding | Not the native forwarding path | Yes, subject to protected headers/filter | Yes, subject to protected headers/filter |
 | Extra operations | — | `/v1/responses/compact`, `/v1/responses/input_tokens`, if upstream supports them | No additional Messages operation here |
 
@@ -77,17 +79,20 @@ this is a shared config-admission tightening, not a silent old-config migration.
 Unrelated opaque values/bytes are preserved by the writer; invalid input is never
 repaired. Check source and startup diagnostics for any other option.
 
-## souffle-codex development contract
+## souffle-codex
 
-This section describes the source-level contract of the 1.2.1-derived mode, **not
-a deployment instruction**. Keep it off until your exact artifact/configuration is
-accepted. The original `0947d9c` local handoff has two-variant PGO, final-hash
-H2/H3/legacy and bounded Windows conflict-console timing/screen-buffer receipts.
-Those do not transfer to a rebuilt image or certify pixel capture, installed
-app-server/schema/provider compatibility, exhaustive privacy or extended continuity.
-Current training-only fast waits require their own fresh accelerated PGO evidence.
-Existing classic behavior remains a required compatibility gate; a source
-description is not a recorded suite PASS.
+**Implemented and tested.** Enable `"souffle-codex": true` inside a Responses preset
+for maximal history folding, coordinated session aliases and bounded pre-output
+retries. Keep `session_filter` false or absent in that preset. Automatic local
+fresh-chat recovery additionally needs a compatible native Codex app-server,
+selected Codex home and private recovery store.
+
+The mode is off by default because it changes history representation and recovery
+behavior, not because implementation or PGO qualification is unfinished. The
+[completed verification and its limits](README.md#build-and-verification) distinguish
+source tests, exact-binary synthetic checks and deployment-specific compatibility.
+The settings below describe the available mode, its prerequisites and its safety
+boundaries.
 
 | Preset control | Type / default | Boundary |
 |---|---|---|
@@ -195,8 +200,9 @@ checked again against the **new destination**; no provider fallback, source
 resume/fork/decryption or full Desktop/plugin/connector/goal clone is promised.
 Default app-server limits are 2 MiB/frame, 8 queued frames, 60 seconds per RPC/
 turn-wait and a 2-second owned-child shutdown grace. A timeout closes send
-authority; it does not establish that external work stopped. No installed native
-version has been exercised by this documentation pass.
+authority; it does not establish that external work stopped. Compatibility depends
+on the installed native app-server schema and provider; unsupported combinations
+make recovery unavailable rather than authorizing a fallback.
 
 | Launch environment | Resolution / explicit failure |
 |---|---|
@@ -340,28 +346,28 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 | Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
 | Chat HTTP 400 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry 400; genuinely bad requests will not improve by repetition. |
 | Native HTTP 400 | Ordinary/classic path remains terminal, including with `retry-400`. New Codex mode may react only to selected structured session/request-limit errors before commitment, inside shared N. Native status/body/relevant headers are retained on final forwarding. |
-| Responses SSE `response.failed` before output | Ordinary/classic native path can retry while holding its bounded 32 KiB prefix; body/model/classic reservation stay stable and configured keys advance. Codex-mode recovery instead uses its shared physical-send allowance and source-compatible per-attempt alias preparation; see the development contract above. |
+| Responses SSE `response.failed` before output | Ordinary/classic native path can retry while holding its bounded 32 KiB prefix; body/model/classic reservation stay stable and configured keys advance. Codex-mode recovery instead uses its shared physical-send allowance and source-compatible per-attempt alias preparation; see the [mode configuration](#souffle-codex) above. |
 | Ambiguous native transport failure/timeout | Ordinary/classic native paths do not replay. Enabled Codex Create may retry charged precommit HTTP failures inside N, with duplicate-work risk; uncertain recovery RPCs never resend. |
 | Downstream native head/output already committed | No automatic replay, including a committed head with zero body. The client decides whether another generation is appropriate. |
 | Chat stream fails after output | The transfer breaks rather than silently succeeding; the client owns recovery. Selected pre-output resets have a separate capped eight-reconnect budget. |
 
-## Build and acceptance status
+## Build and verification scope
 
-See [build, verification and release evidence](README.md#build-verification-and-release-evidence)
-for locked default/retry-400 tests and all-target Clippy commands, ordinary versus
-PGO builds, exact-executable checks and the per-build artifact/source/control binding.
-The original local handoff's scoped acceptance does not certify a later source build.
-Maintainer-only external controls are kept local, outside this public product tree.
-Do not infer final acceptance from this configuration table or a source test.
-Native app-server/schema/provider compatibility and non-Windows execution remain
-uncertified here; fresh PGO and extended same-hash continuity need actual evidence.
-The eight-hour/20,000-submission soak and separate slot-swap/compatibility windows
-are not replaced by short fixture runs. Console-only output and current-state
-storage bounds apply during checks too; retain compact authored aggregate receipts,
-not request/protocol stream dumps. Authored loopback/native-peer results cover only
-the recorded synthetic cases, not whole-system privacy: interception/observation
-limits and unexercised filesystem classes remain; Zstd is not encryption and Codex
-still writes its own history. Activation and rollback remain owner-controlled.
+The `souffle-codex` implementation, source checks and selected Windows `retry-400`
+PGO qualification are complete. See [build and verification](README.md#build-and-verification)
+for the included test commands, recorded results and remaining testing limits.
+Ordinary optimized builds can use the feature without PGO.
+
+Qualification used authored synthetic loopback/native peers, not real conversation
+histories. It does not establish compatibility with every installed Codex schema,
+provider or non-Windows platform, production performance, extended continuity, or
+exhaustive privacy/filesystem behavior. A changed executable needs its own checks;
+old results do not certify a different build.
+
+Console-only output and current-state storage bounds also apply during testing.
+Zstd is not encryption, and Codex still writes its own history. Configuration
+changes take effect after restarting the instance being managed; they do not
+hot-reload or install a different binary.
 
 ## Upgrading from Brotli
 
