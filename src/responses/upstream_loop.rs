@@ -88,3 +88,61 @@ pub(crate) fn matches_body(headers: &HeaderMap, bytes: &[u8]) -> bool {
     }
     plain(bytes) || serde_json::from_slice(bytes).is_ok_and(|value| envelope(&value))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const MSG: &str =
+        "loop detected: request looped back from upstream ext-channel#26(zoowyoo.xyz)";
+
+    #[test]
+    fn only_complete_bounded_diagnostics_and_supported_envelopes() {
+        let headers = HeaderMap::new();
+        assert!(plain(MSG.as_bytes()));
+        assert!(diagnostic("HTTP 400: loop detected: request looped back from upstream ext-channel#1(edge-2.RELAY.test)"));
+        for tail in [
+            "(relay.test)",
+            "-1(relay.test)",
+            "2a(relay.test)",
+            "12345678901(relay.test)",
+            "1()",
+            "1(test)",
+            "1(-bad.test)",
+            "1(a..test)",
+            "1(host.test/path)",
+            "1(host.test:443)",
+            "1(host.test) extra",
+            "1(127.0.0.1)",
+        ] {
+            assert!(!diagnostic(&MSG.replace("26(zoowyoo.xyz)", tail)), "{tail}");
+        }
+        assert!(!diagnostic(&MSG.replace("zoowyoo", &"x".repeat(64))));
+        assert!(!diagnostic(&format!("HTTP 429: {MSG}")));
+        assert!(!diagnostic(&format!("{}{}", " ".repeat(400), MSG)));
+        assert!(!plain(&[MSG.as_bytes(), &[0xff]].concat()));
+        for value in [
+            json!({"error":{"message":MSG}}),
+            json!({"type":"error","message":MSG}),
+            json!({"type":"response.failed","response":{"error":{"message":MSG}}}),
+        ] {
+            assert!(envelope(&value));
+            assert!(!matches_body(
+                &headers,
+                format!("{value} trailing").as_bytes()
+            ));
+        }
+        for value in [
+            json!(MSG),
+            json!({"message":MSG}),
+            json!({"error":MSG}),
+            json!({"error":{"code":MSG}}),
+            json!({"error":{"message":format!("quoted: {MSG}")}}),
+            json!({"type":"response.output_text.delta","delta":MSG}),
+            json!({"output":[{"text":MSG}]}),
+        ] {
+            assert!(!envelope(&value), "{value}");
+        }
+    }
+}

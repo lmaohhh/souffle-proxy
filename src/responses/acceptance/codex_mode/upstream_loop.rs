@@ -159,3 +159,217 @@ async fn codex_channel_domain_never_requests_session_rotation() {
         }
     }
 }
+
+const DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n";
+
+async fn assert_last_reply(
+    http3: bool,
+    codex: bool,
+    path: &str,
+    input: &str,
+    mut replies: Vec<Reply>,
+    n: usize,
+) {
+    let count = replies.len();
+    let last = replies.last().unwrap().clone();
+    replies.push(ok_reply()); // A hidden extra send must fail the assertion.
+    let (state, captured, _peer) = fixture(http3, codex, replies, n).await;
+    let response = build_router(state.clone())
+        .oneshot(request(path, input))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        last.status,
+        "{path} codex={codex} h3={http3} n={n} expected {count} sends"
+    );
+    for (name, value) in last.headers {
+        assert_eq!(response.headers()[name], value, "last {name}");
+    }
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), last.chunks.concat());
+    let records = captured.lock().unwrap();
+    assert_eq!(
+        records.len(),
+        count,
+        "{path} codex={codex} h3={http3} n={n}"
+    );
+    assert!(records.iter().all(|record| record.body == records[0].body));
+    assert_eq!(state.slots[0].key_index.load(Ordering::Relaxed), count);
+    assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(state.semaphore.available_permits(), 20);
+}
+
+async fn budgets(http3: bool, codex: bool) {
+    let first = Reply {
+        status: 400,
+        headers: vec![("x-request-id", "first"), ("retry-after", "1")],
+        chunks: vec![Bytes::from_static(DIAGNOSTIC.as_bytes())],
+    };
+    let nested = bad_request(
+        "application/json",
+        &format!(r#"{{"response":{{"error":{{"message":"{DIAGNOSTIC}"}},"output":[]}}}}"#),
+    );
+    let last = bad_request("application/json; charset=utf-8", &format!(" {{\"type\":\"error\", \"message\":\"HTTP 400: {DIAGNOSTIC}\", \"code\":\"relay_error\"}}\n"));
+    let busy = Reply {
+        status: 429,
+        headers: vec![],
+        chunks: vec![Bytes::from_static(b"busy")],
+    };
+    // Verify both an exhausted total and a smaller per-cause cap, with a
+    // non-loop failure consuming the same total and not resetting the cap.
+    for (n, sequence) in [
+        (1, vec![first.clone()]),
+        (2, vec![last.clone(), nested.clone()]),
+        (3, vec![busy.clone(), nested.clone(), last.clone()]),
+        (8, vec![first, busy, nested, last]),
+    ] {
+        assert_last_reply(http3, codex, "/v1/responses", INPUT, sequence, n).await;
+    }
+}
+
+#[tokio::test]
+async fn exhaustion_and_shared_allowance_h2_h3() {
+    tokio::join!(
+        budgets(false, false),
+        budgets(false, true),
+        budgets(true, false),
+        budgets(true, true)
+    );
+}
+
+#[tokio::test]
+async fn near_misses_other_operations_and_200_never_gain_a_loop_retry_h2_h3() {
+    for http3 in [false, true] {
+        for codex in [false, true] {
+            let mut encoded = bad_request("text/plain", DIAGNOSTIC);
+            encoded.headers.push(("content-encoding", "gzip"));
+            let mut failed = bad_request(
+                "application/json",
+                &format!(r#"{{"status":"failed","error":{{"message":"{DIAGNOSTIC}"}}}}"#),
+            );
+            failed.status = 200;
+            let mut forbidden = bad_request("text/plain", DIAGNOSTIC);
+            forbidden.status = 403;
+            for reply in [
+                bad_request("text/plain", &format!("echoed: {DIAGNOSTIC}")),
+                bad_request(
+                    "application/json",
+                    r#"{"error":{"message":"This conversation has reached 100 model turns."}}"#,
+                ),
+                bad_request(
+                    "application/json",
+                    &format!(r#"{{"error":{{"message":"{DIAGNOSTIC} more"}}}}"#),
+                ),
+                bad_request(
+                    "application/json",
+                    &format!(r#"{{"metadata":{{"error":{{"message":"{DIAGNOSTIC}"}}}}}}"#),
+                ),
+                bad_request(
+                    "application/json",
+                    &format!(
+                        r#"{{"response":{{"output":[{{"text":"visible"}}],"error":{{"message":"{DIAGNOSTIC}"}}}}}}"#
+                    ),
+                ),
+                encoded,
+                forbidden,
+                failed,
+            ] {
+                assert_last_reply(http3, codex, "/responses", INPUT, vec![reply], 4).await;
+            }
+            for path in ["/responses/compact", "/v1/responses/input_tokens"] {
+                assert_last_reply(
+                    http3,
+                    codex,
+                    path,
+                    r#"{"input":"authored"}"#,
+                    vec![bad_request("text/plain", DIAGNOSTIC)],
+                    4,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_replay_of_mixed_or_generated_streams_h2_h3() {
+    for http3 in [false, true] {
+        for codex in [false, true] {
+            let error = loop_frame();
+            for wire in [
+                format!("{DELTA}{error}"),
+                format!("{error}{DELTA}"),
+                format!("{error}data: partial"),
+                format!("{error}data: not-json\n\n"),
+                format!("data: {{\"type\":\"error\",\"message\":\"other\"}}\n\n{error}"),
+                format!(
+                    "event: unknown\ndata: {{\"type\":\"error\",\"message\":\"{DIAGNOSTIC}\"}}\n\n"
+                ),
+            ] {
+                assert_last_reply(
+                    http3,
+                    codex,
+                    "/responses",
+                    STREAM,
+                    vec![bad_request(SSE, &wire)],
+                    3,
+                )
+                .await;
+            }
+            let mut reply = bad_request(SSE, &format!("{DELTA}{error}"));
+            reply.status = 200;
+            assert_last_reply(http3, codex, "/v1/responses", STREAM, vec![reply], 3).await;
+        }
+    }
+}
+
+async fn cancel_during_backoff(http3: bool, codex: bool) {
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let controls = PeerControls {
+        body_sent: Some(sent.clone()),
+        ..Default::default()
+    };
+    let (mut state, captured, _peer) = sequence_fixture_controlled(
+        http3,
+        vec![bad_request("text/plain", DIAGNOSTIC), ok_reply()],
+        3,
+        controls,
+    )
+    .await;
+    let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+    Arc::get_mut(&mut slot.config).unwrap().codex.enabled = codex;
+    let mut pending =
+        Box::pin(build_router(state.clone()).oneshot(request("/v1/responses", INPUT)));
+    tokio::select! {
+        reply = &mut pending => panic!("unexpected early response {reply:?}"),
+        () = sent.notified() => {},
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("peer did not send 400"),
+    }
+    // Real first delay is 750–1250 ms. Poll through receipt, cancel the
+    // owning future, and keep the peer up past the entire retry window.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 1);
+    drop(pending);
+    assert_eq!(state.stats.active_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(state.semaphore.available_permits(), 20);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(state.slots[0].key_index.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn cancellation_during_real_backoff_releases_permit_h2_h3() {
+    tokio::join!(
+        cancel_during_backoff(false, false),
+        cancel_during_backoff(false, true),
+        cancel_during_backoff(true, false),
+        cancel_during_backoff(true, true)
+    );
+}
