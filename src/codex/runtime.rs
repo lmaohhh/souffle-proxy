@@ -107,7 +107,6 @@ async fn in_worker<T: Send + 'static>(
     work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let permit = cpu
-        .clone()
         .acquire_owned()
         .await
         .map_err(|_| "Codex transform workers unavailable")?;
@@ -179,25 +178,36 @@ impl DiscoveryMemo {
     }
 }
 
+fn plan_in_worker(
+    original: &Arc<RawMap>,
+    headers: HeaderMap,
+    target: &str,
+    mut memo: DiscoveryMemo,
+    history: &Mutex<history::History>,
+    cancelled: &AtomicBool,
+) -> Result<(RawMap, HeaderMap, Option<Context>, DiscoveryMemo), String> {
+    // Discovery reads the immutable request. Only the admitted worker may
+    // clone the mutable attempt, after its first cancellation check.
+    let Discovery { context, scope } = memo.discover(original, &headers, target)?;
+    let mut body = clone_original(original);
+    history
+        .lock()
+        .map_err(|_| "Codex history state unavailable")?
+        .transform_guarded(&mut body, &scope, super::now_ms(), cancelled)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Codex transform canceled".to_string());
+    }
+    Ok((body, headers, context, memo))
+}
+
 async fn plan(
     original: Arc<RawMap>,
     headers: HeaderMap,
     target: String,
-    mut memo: DiscoveryMemo,
+    memo: DiscoveryMemo,
 ) -> Result<(RawMap, HeaderMap, Option<Context>, DiscoveryMemo), String> {
     in_worker(CPU.clone(), move |cancelled| {
-        // Discovery reads the immutable request. Only the admitted worker may
-        // clone the mutable attempt, after its first cancellation check.
-        let Discovery { context, scope } = memo.discover(&original, &headers, &target)?;
-        let mut body = clone_original(&original);
-        HISTORY
-            .lock()
-            .map_err(|_| "Codex history state unavailable")?
-            .transform_guarded(&mut body, &scope, super::now_ms(), cancelled)?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err("Codex transform canceled".to_string());
-        }
-        Ok((body, headers, context, memo))
+        plan_in_worker(&original, headers, &target, memo, &HISTORY, cancelled)
     })
     .await
 }
@@ -712,6 +722,45 @@ mod tests {
                 assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn memo_hit_still_runs_fresh_history_after_interleaved_cache_changes() {
+        let original: RawMap = serde_json::from_str(r#"{"model":"runtime-interleaved","session_id":"authored-interleaved","input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{ "role":"developer", "content":"protected", "annotations":{"n":900719925474099312345,"x":1,"x":2}},{"role":"user","content":"latest"}],"opaque":{"same":1,"same":2,"utf16":"\ud800"}}"#).unwrap();
+        let original = Arc::new(original);
+        let before = serde_json::to_vec(&*original).unwrap();
+        let target = "https://interleaved-authored.invalid";
+        let history = Arc::new(Mutex::new(history::History::new()));
+        let cancel = AtomicBool::new(false);
+        let scope = history::scope(&original, &HeaderMap::new(), target).unwrap();
+        let (first, _, _, memo) = plan_in_worker(&original, HeaderMap::new(), target, DiscoveryMemo::default(), &history, &cancel).unwrap();
+        let expected = serde_json::to_vec(&first).unwrap();
+        assert_ne!(expected, before, "fixture must exercise an actual fold");
+        assert!(first["input"].get().contains(r#""n":900719925474099312345,"x":1,"x":2"#));
+
+        // An independent worker publishes enough distinct real entries to
+        // evict the prior prefix. The memo survives but no fold/output does.
+        let interleaved_history = history.clone();
+        let interleaver = tokio::task::spawn_blocking(move || {
+            let mut history = interleaved_history.lock().unwrap();
+            for n in 0..66 {
+                let mut body: RawMap = serde_json::from_str(&format!(r#"{{"input":[{{"role":"assistant","content":"interleave-{n}"}},{{"role":"assistant","content":"b"}}]}}"#)).unwrap();
+                assert!(history.transform(&mut body, &scope, super::super::now_ms()).unwrap());
+            }
+        });
+        interleaver.await.unwrap();
+        let (second, _, _, mut memo) = plan_in_worker(&original, HeaderMap::new(), target, memo, &history, &cancel).unwrap();
+        assert_eq!(memo.discoveries, 1);
+        assert_eq!(serde_json::to_vec(&second).unwrap(), expected);
+
+        // Replacing the shared cache between plans is seen on the next memo
+        // hit too; no prepared attempt can be carried by the pure entry.
+        *history.lock().unwrap() = history::History::new();
+        let (third, _, _, next) = plan_in_worker(&original, HeaderMap::new(), target, memo, &history, &cancel).unwrap();
+        memo = next;
+        assert_eq!(memo.discoveries, 1);
+        assert_eq!(serde_json::to_vec(&third).unwrap(), expected);
+        assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
     }
 
     #[test]
