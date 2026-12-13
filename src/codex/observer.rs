@@ -78,10 +78,17 @@ impl ReadDb {
                 std::ptr::from_ref(&*budget).cast_mut().cast(),
             );
         }
+        conn.set_prepared_statement_cache_capacity(8);
         Ok(Self {
             conn,
             _budget: budget,
         })
+    }
+    fn query_cached<T>(
+        &self, query: &str, params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.conn.prepare_cached(query)?.query_row(params, read)
     }
     fn require(&self, table: &str, required: &[&str]) -> Result<()> {
         let kind: Option<String> = sql(self
@@ -252,8 +259,13 @@ impl Monitor {
         self.poll_at(super::now_ms())
     }
     fn poll_at(&mut self, now: u64) -> Result<Vec<Incident>> {
+        self.poll_at_with_identity(now, db_identity)
+    }
+    fn poll_at_with_identity(
+        &mut self, now: u64, mut identity_at: impl FnMut(&Path) -> Result<DbIdentity>,
+    ) -> Result<Vec<Incident>> {
         let path = self.home.join("logs_2.sqlite");
-        let identity = db_identity(&path)?;
+        let identity = identity_at(&path)?;
         let db = ReadDb::open(&path)?;
         db.require(
             "logs",
@@ -280,12 +292,9 @@ impl Monitor {
         } else {
             self.cursor.unwrap_or(0)
         };
-        let mut seen = if replaced {
-            BTreeMap::new()
-        } else {
-            self.seen.clone()
-        };
-        seen.retain(|_, v: &mut Seen| now.saturating_sub(v.last_seen) <= WEEK_MS);
+        // Stage only on the first processable row. No map mutation is visible
+        // until all rows and the final file-identity fence have succeeded.
+        let mut staged_seen = None;
         let mut stmt = sql(db.prepare("SELECT id,ts,thread_id,feedback_log_body FROM logs WHERE id > ?1 AND id <= ?2 AND level IN ('WARN','ERROR') AND (target LIKE 'codex_core::responses_retry%' OR target LIKE 'codex_core::session%') AND feedback_log_body LIKE ?3 ORDER BY id LIMIT 257"))?;
         let mut rows = sql(stmt.query(rusqlite::params![last, maximum, format!("%{TRIGGER}%")]))?;
         let mut incidents = Vec::new();
@@ -312,6 +321,11 @@ impl Monitor {
                 thread.as_deref().unwrap_or("unknown"),
                 turn.as_deref().unwrap_or("unknown")
             );
+            let seen = staged_seen.get_or_insert_with(|| {
+                let mut seen = if replaced { BTreeMap::new() } else { self.seen.clone() };
+                seen.retain(|_, v: &mut Seen| now.saturating_sub(v.last_seen) <= WEEK_MS);
+                seen
+            });
             if !seen.contains_key(&key) && seen.len() >= SEEN_LIMIT {
                 return Err(ObserverError("observer_capacity"));
             }
@@ -350,12 +364,18 @@ impl Monitor {
             processed += 1;
             last_processed = id;
         }
-        if db_identity(&path)? != identity {
+        if identity_at(&path)? != identity {
             return Err(ObserverError("source_database_changed"));
         }
         self.identity = Some(identity);
         self.cursor = Some(cursor);
-        self.seen = seen;
+        if let Some(seen) = staged_seen {
+            self.seen = seen;
+        } else if replaced {
+            self.seen.clear();
+        } else {
+            self.seen.retain(|_, v| now.saturating_sub(v.last_seen) <= WEEK_MS);
+        }
         Ok(incidents)
     }
 }
@@ -566,7 +586,10 @@ impl RecoveryCandidate {
     /// Deserialization validates bindings, NOT authorization. Re-assess current
     /// source/policy immediately before each parent's sealed send boundary.
     pub(crate) fn from_json(value: &Value) -> Result<Self> {
-        let item: Self = serde_json::from_value(value.clone())
+        Self::from_owned_json(value.clone())
+    }
+    pub(crate) fn from_owned_json(value: Value) -> Result<Self> {
+        let item: Self = serde_json::from_value(value)
             .map_err(|_| ObserverError("candidate_invalid"))?;
         item.incident.validate()?;
         if item.version != 1
@@ -609,6 +632,10 @@ struct SourceDb {
     history: ReadDb,
     goals: Option<ReadDb>,
     edges: bool,
+    // SQL shapes only: authoritative rows are queried on every call. Cells and
+    // prepared statements die with this fresh read transaction, never a barrier.
+    meta_query: std::cell::OnceCell<Result<String>>,
+    latest_query: std::cell::OnceCell<Result<String>>,
 }
 #[derive(Clone)]
 struct ThreadMeta {
@@ -669,6 +696,8 @@ impl SourceDb {
             history,
             goals,
             edges,
+            meta_query: std::cell::OnceCell::new(),
+            latest_query: std::cell::OnceCell::new(),
         })
     }
     /// Walk direct edge pages in Rust instead of a recursive UNION. SQLite only
@@ -684,7 +713,7 @@ impl SourceDb {
         let mut retained_bytes = 0usize;
         let mut scanned_edges = 0usize;
         while let Some(parent) = queue.pop_front() {
-            let has_oversize: bool = sql(self.state.query_row(
+            let has_oversize: bool = sql(self.state.query_cached(
                 "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?1 AND (child_thread_id IS NULL OR length(CAST(child_thread_id AS BLOB)) > ?2))",
                 rusqlite::params![parent, MAX_DESCENDANT_ID_BYTES as i64],
                 |r| r.get(0),
@@ -694,7 +723,7 @@ impl SourceDb {
             }
             let mut offset = 0i64;
             loop {
-                let mut stmt = sql(self.state.prepare(
+                let mut stmt = sql(self.state.prepare_cached(
                     "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id=?1 AND length(CAST(child_thread_id AS BLOB)) <= ?2 LIMIT ?3 OFFSET ?4",
                 ))?;
                 let mut rows = sql(stmt.query(rusqlite::params![
@@ -742,6 +771,13 @@ impl SourceDb {
     }
 
     fn meta(&self, id: &str) -> Result<Option<ThreadMeta>> {
+        let query = self.meta_query.get_or_init(|| self.meta_sql());
+        let query = query.as_ref().map_err(Clone::clone)?;
+        sql(self.state.query_cached(query, [id], |r| Ok(ThreadMeta {
+            id: r.get(0)?, cwd:r.get(1)?, provider:r.get(2)?, archived:r.get::<_,i64>(3)? != 0, policy:r.get(4)?, approval:r.get(5)?, title:r.get::<_,Option<String>>(6)?.unwrap_or_default(), model:r.get(7)?, effort:r.get(8)?, project:r.get(9)?, history_mode:r.get(10)?, rollout_path:r.get(11)?,
+        })).optional())
+    }
+    fn meta_sql(&self) -> Result<String> {
         let cols = self.state.columns("threads")?;
         let optional = [
             "title",
@@ -762,9 +798,7 @@ impl SourceDb {
             })
             .collect::<Vec<_>>()
             .join(",");
-        sql(self.state.query_row(&format!("SELECT id,cwd,model_provider,archived,sandbox_policy,approval_mode,{fields} FROM threads WHERE id=?1"), [id], |r| Ok(ThreadMeta {
-            id: r.get(0)?, cwd:r.get(1)?, provider:r.get(2)?, archived:r.get::<_,i64>(3)? != 0, policy:r.get(4)?, approval:r.get(5)?, title:r.get::<_,Option<String>>(6)?.unwrap_or_default(), model:r.get(7)?, effort:r.get(8)?, project:r.get(9)?, history_mode:r.get(10)?, rollout_path:r.get(11)?,
-        })).optional())
+        Ok(format!("SELECT id,cwd,model_provider,archived,sandbox_policy,approval_mode,{fields} FROM threads WHERE id=?1"))
     }
     fn ancestry(&self, id: &str) -> Result<Vec<String>> {
         let mut chain = vec![id.to_string()];
@@ -772,7 +806,7 @@ impl SourceDb {
             return Ok(chain);
         }
         loop {
-            let mut stmt = sql(self.state.prepare("SELECT DISTINCT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?1 LIMIT 2"))?;
+            let mut stmt = sql(self.state.prepare_cached("SELECT DISTINCT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?1 LIMIT 2"))?;
             let rows =
                 sql(stmt.query_map([chain.last().expect("nonempty")], |r| r.get::<_, String>(0)))?;
             let parents: Vec<String> = sql(rows.collect())?;
@@ -793,13 +827,13 @@ impl SourceDb {
         }
     }
     fn latest(&self, id: &str) -> Result<Option<Turn>> {
-        let has_started = self
-            .history
-            .columns("thread_turns")?
-            .iter()
-            .any(|v| v == "started_at");
-        let timestamp = if has_started { "started_at" } else { "NULL" };
-        sql(self.history.query_row(&format!("SELECT turn_id,status,{timestamp} FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1"), [id], |r| Ok(Turn { id: r.get(0)?, status: r.get(1)?, started: timestamp_seconds(r.get_ref(2)?) })).optional())
+        let query = self.latest_query.get_or_init(|| {
+            let has_started = self.history.columns("thread_turns")?.iter().any(|v| v == "started_at");
+            let timestamp = if has_started { "started_at" } else { "NULL" };
+            Ok(format!("SELECT turn_id,status,{timestamp} FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1"))
+        });
+        let query = query.as_ref().map_err(Clone::clone)?;
+        sql(self.history.query_cached(query, [id], |r| Ok(Turn { id: r.get(0)?, status: r.get(1)?, started: timestamp_seconds(r.get_ref(2)?) })).optional())
     }
     fn source(&self, id: &str, turn_id: &str) -> Result<SourceDecision> {
         let Some(meta) = self.meta(id)? else {
@@ -932,10 +966,10 @@ impl SourceDb {
         })
     }
 }
-struct SourceDecision {
-    status: Eligibility,
-    reason: Option<String>,
-    source: Option<SourceSettings>,
+pub(crate) struct SourceDecision {
+    pub(crate) status: Eligibility,
+    pub(crate) reason: Option<String>,
+    pub(crate) source: Option<SourceSettings>,
 }
 impl SourceDecision {
     fn no(status: Eligibility, reason: &str) -> Self {
@@ -1024,7 +1058,18 @@ impl Monitor {
     /// Retain the sealed snapshot unchanged while checking current policy,
     /// evidence and settings at a later capsule/RPC barrier. Never re-export
     /// merely to recheck; the caller owns immutable checkpoint publication.
+    pub(crate) fn revalidate_source(&self, sealed: &RecoveryCandidate) -> Result<SourceDecision> {
+        let current = self.revalidate_decision(sealed)?;
+        Ok(SourceDecision { status: current.status, reason: current.reason, source: current.source })
+    }
     pub(crate) fn revalidate(&self, sealed: &RecoveryCandidate) -> Result<RecoveryCandidate> {
+        let mut current = self.revalidate_decision(sealed)?;
+        if current.status == Eligibility::Eligible {
+            current.checkpoint = sealed.checkpoint.clone();
+        }
+        Ok(current)
+    }
+    fn revalidate_decision(&self, sealed: &RecoveryCandidate) -> Result<RecoveryCandidate> {
         let mut current = self.assess(&sealed.incident)?;
         let checkpoint = sealed
             .checkpoint
@@ -1042,7 +1087,6 @@ impl Monitor {
             current.reason = Some("plaintext_request_unavailable".into());
             return Ok(current);
         }
-        current.checkpoint = Some(checkpoint.clone());
         Ok(current)
     }
 

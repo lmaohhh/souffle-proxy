@@ -643,6 +643,75 @@ fn json_hash(v: &Value) -> Result<String, String> {
     serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
     Ok(super::digest(&writer.bytes))
 }
+// Release-dependency A/B rejected the stream's CPU cost on escaped/many-node
+// JSON. Keep the exact alternative only for bounded regression/probe coverage.
+#[cfg(test)]
+fn streamed_json_hash(v: &Value) -> Result<String, String> {
+    validate_value(v, CHECKPOINT_DECODED, 0)?;
+    serialized_hash(v, CHECKPOINT_DECODED)
+}
+#[cfg(test)]
+fn serialized_hash(v: &impl Serialize, limit: usize) -> Result<String, String> {
+    let mut writer = BoundedDigest::new(limit);
+    serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
+    Ok(writer.finish())
+}
+
+/// Hash the serializer's exact byte stream without retaining the full JSON.
+#[cfg(test)]
+struct BoundedDigest {
+    digest: ring::digest::Context,
+    written: usize,
+    limit: usize,
+    buffer: [u8; 4096],
+    buffered: usize,
+}
+#[cfg(test)]
+impl BoundedDigest {
+    fn new(limit: usize) -> Self {
+        Self {
+            digest: ring::digest::Context::new(&ring::digest::SHA256), written: 0, limit,
+            buffer: [0; 4096], buffered: 0,
+        }
+    }
+    fn drain(&mut self) {
+        if self.buffered != 0 {
+            self.digest.update(&self.buffer[..self.buffered]);
+            self.buffered = 0;
+        }
+    }
+    fn finish(mut self) -> String {
+        self.drain();
+        let digest = self.digest.finish();
+        let mut out = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+#[cfg(test)]
+impl Write for BoundedDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.checked_add(bytes.len())
+            .filter(|n| *n <= self.limit)
+            .ok_or_else(|| std::io::Error::other("decoded capsule limit"))?;
+        // Serde emits punctuation/escapes as tiny writes. Coalesce them in a
+        // fixed stack buffer; large slices still go directly to SHA256.
+        if bytes.len() >= self.buffer.len() {
+            self.drain();
+            self.digest.update(bytes);
+        } else {
+            if bytes.len() > self.buffer.len() - self.buffered { self.drain(); }
+            self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+            self.buffered += bytes.len();
+        }
+        self.written = next;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.drain(); Ok(()) }
+}
 // Stop oversized/deeply nested authored or restored JSON before serde recurses or
 // hashing grows an unbounded temporary. Serialized-byte cap remains independent.
 fn validate_value(v: &Value, remaining: usize, depth: usize) -> Result<usize, String> {
@@ -834,6 +903,75 @@ fn decode(kind: Kind, bytes: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bounded_json_hash_reference(v: &Value) -> Result<String, String> {
+        validate_value(v, CHECKPOINT_DECODED, 0)?;
+        let mut writer = BoundedVec { bytes: Vec::new(), limit: CHECKPOINT_DECODED };
+        serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
+        Ok(super::super::digest(&writer.bytes))
+    }
+
+    #[test]
+    fn streamed_hash_aborts_without_partial_digest() {
+        struct LateError;
+        impl Serialize for LateError {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("authored prefix")?;
+                Err(serde::ser::Error::custom("authored late error"))
+            }
+        }
+        assert_eq!(serialized_hash(&LateError, 1024).unwrap_err(), "capsule hash serialization limit");
+        let mut writer = BoundedDigest::new(4);
+        writer.write_all(b"1234").unwrap();
+        assert!(writer.write_all(b"5").is_err());
+        assert_eq!(writer.written, 4);
+        writer.flush().unwrap();
+        assert_eq!(writer.finish(), super::super::digest(b"1234"));
+        let mut writer = BoundedDigest::new(usize::MAX);
+        writer.written = usize::MAX;
+        assert!(writer.write_all(b"1").is_err(), "checked_add must refuse overflow");
+        for length in [4095, 4096, 4097, 8193] {
+            let bytes = vec![b'x'; length];
+            let mut writer = BoundedDigest::new(length);
+            for chunk in bytes.chunks(7) { writer.write_all(chunk).unwrap(); }
+            assert_eq!(writer.finish(), super::super::digest(&bytes));
+        }
+    }
+
+    #[test]
+    fn streamed_capsule_hash_matches_bounded_vec_reference() {
+        let values = [
+            Value::Null, serde_json::json!([true, false, 0, -1, 1.25, 1e100]),
+            serde_json::json!({"z":"\u{0000}\n\r\t\\\"", "a":"Authored 😃 中 é", "nested":[{"b":2,"a":1}]}),
+            Value::String("escape\n😃\\".repeat(16384)),
+        ];
+        for value in values {
+            let reference = bounded_json_hash_reference(&value);
+            assert_eq!(json_hash(&value), reference);
+            assert_eq!(streamed_json_hash(&value), reference);
+        }
+    }
+
+    #[test]
+    fn streamed_hash_enforces_exact_serialized_limit() {
+        for length in [CHECKPOINT_DECODED - 3, CHECKPOINT_DECODED - 2, CHECKPOINT_DECODED - 1] {
+            let value = Value::String("x".repeat(length));
+            let actual = json_hash(&value);
+            assert_eq!(actual, bounded_json_hash_reference(&value));
+            assert_eq!(streamed_json_hash(&value), actual);
+            assert_eq!(actual.is_ok(), length + 2 <= CHECKPOINT_DECODED);
+        }
+        let escaped = Value::String("\u{0000}".repeat(CHECKPOINT_DECODED / 6 + 1));
+        assert_eq!(json_hash(&escaped).unwrap_err(), "capsule hash serialization limit");
+        assert_eq!(streamed_json_hash(&escaped), json_hash(&escaped));
+        let mut deep = Value::Null;
+        for _ in 0..120 { deep = Value::Array(vec![deep]); }
+        assert_eq!(json_hash(&deep).unwrap_err(), "capsule JSON work/depth limit");
+        assert_eq!(streamed_json_hash(&deep), json_hash(&deep));
+    }
+
+
     #[cfg(windows)]
     struct Fixture {
         base: PathBuf,

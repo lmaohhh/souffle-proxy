@@ -68,6 +68,252 @@ fn turn(db: &Connection, thread: &str, turn: &str, status: &str, ordinal: i64, s
 }
 
 #[test]
+fn poll_idle_seen_defers_clone_and_expires_only_on_success() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("retained:turn".into(), Seen {
+        count: 7, alerted: true, last_alert: 0, last_seen: WEEK_MS,
+    });
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 1, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let retained = m.seen.get_key_value("retained:turn").unwrap().0.as_ptr();
+    assert!(m.poll_at(WEEK_MS + 1).unwrap().is_empty());
+    assert!(!m.seen.contains_key("expired:turn"));
+    assert_eq!(m.seen["retained:turn"].count, 7);
+    assert_eq!(m.seen.get_key_value("retained:turn").unwrap().0.as_ptr(), retained,
+        "idle success must retain the existing key allocation, not clone the debounce map");
+}
+
+#[test]
+fn poll_failed_late_row_preserves_seen_and_cursor() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 3, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let before_cursor = m.cursor;
+    let before_identity = m.identity.clone();
+    let before_key = m.seen.keys().next().unwrap().as_ptr();
+    f.log("source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    f.log(&"x".repeat(102), Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    assert_eq!(m.poll_at(WEEK_MS + 1).unwrap_err().0, "incident_ids_too_large");
+    assert_eq!(m.cursor, before_cursor);
+    assert_eq!(m.identity, before_identity);
+    assert_eq!(m.seen.len(), 1);
+    assert_eq!(m.seen["expired:turn"].count, 3);
+    assert_eq!(m.seen.keys().next().unwrap().as_ptr(), before_key);
+    f.logs.execute("DELETE FROM logs WHERE id=2", []).unwrap();
+    let incidents = m.poll_at(WEEK_MS + 1).unwrap();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].occurrences, 1, "failed batch must not increment new keys");
+    assert!(!m.seen.contains_key("expired:turn"));
+}
+
+#[test]
+fn poll_capacity_error_rolls_back_prior_rows_and_expiry_boundary() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    for n in 0..SEEN_LIMIT {
+        m.seen.insert(format!("source-{n}:turn"), Seen {
+            count: 1, alerted: true, last_alert: 0, last_seen: 0,
+        });
+    }
+    f.log("source-0", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    f.log("new-source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    assert_eq!(m.poll_at(WEEK_MS).unwrap_err().0, "observer_capacity");
+    assert_eq!(m.cursor, Some(0));
+    assert_eq!(m.seen.len(), SEEN_LIMIT);
+    assert_eq!(m.seen["source-0:turn"].count, 1);
+    let incidents = m.poll_at(WEEK_MS + 1).unwrap();
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(m.seen.len(), 2);
+}
+
+
+#[test]
+fn owned_candidate_parse_matches_borrowed_validation() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    item(&history, "source", "request", "userMessage", "Authored 中 😃 é", 1);
+    let (m, incident) = f.incident("source", "turn-1");
+    let sealed = m.export(&incident).unwrap();
+    let valid = sealed.to_json();
+    assert_eq!(RecoveryCandidate::from_json(&valid).unwrap(), sealed);
+    let mut cases = vec![valid.clone()];
+    for (path, value) in [
+        (vec!["version"], serde_json::json!(2)),
+        (vec!["eventKey"], serde_json::json!("wrong")),
+        (vec!["incident", "occurrences"], serde_json::json!(0)),
+        (vec!["checkpoint", "markdownSha256"], serde_json::json!("wrong")),
+        (vec!["checkpoint", "requestCount"], serde_json::json!(999)),
+        (vec!["checkpoint", "sourceThreadIds"], serde_json::json!(["other"])),
+        (vec!["unknown"], Value::Null),
+    ] {
+        let mut malformed = valid.clone();
+        let mut target = &mut malformed;
+        for key in &path[..path.len() - 1] { target = &mut target[*key]; }
+        target[*path.last().unwrap()] = value;
+        cases.push(malformed);
+    }
+    for value in cases {
+        let borrowed = RecoveryCandidate::from_json(&value);
+        let owned = RecoveryCandidate::from_owned_json(value);
+        assert_eq!(owned, borrowed, "owned parser must share exact binding/checkpoint errors");
+    }
+    let mut owned = valid;
+    let markdown = owned["checkpoint"]["markdown"].as_str().unwrap().as_ptr();
+    let parsed = RecoveryCandidate::from_owned_json(std::mem::take(&mut owned)).unwrap();
+    assert_eq!(parsed.checkpoint.unwrap().markdown.as_ptr(), markdown,
+        "owned JSON parser must move immutable checkpoint strings, not clone them");
+}
+
+#[test]
+fn source_projection_matches_full_revalidation_without_checkpoint_copy() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    item(&history, "source", "request", "userMessage", "Authored task 中 😃", 1);
+    let (mut m, incident) = f.incident("source", "turn-1");
+    let sealed = m.export(&incident).unwrap();
+    let compare = |m: &Monitor, candidate: &RecoveryCandidate| {
+        let full = m.revalidate(candidate);
+        let projection = m.revalidate_source(candidate);
+        match (full, projection) {
+            (Ok(full), Ok(source)) => {
+                assert_eq!(source.status, full.status);
+                assert_eq!(source.reason, full.reason);
+                assert_eq!(source.source, full.source);
+                assert_eq!(full.checkpoint.is_some(), full.status == Eligibility::Eligible);
+            }
+            (Err(full), Err(source)) => assert_eq!(source, full),
+            _ => panic!("full/projection authorization mismatch"),
+        }
+    };
+    compare(&m, &sealed);
+    let mut bad = sealed.clone();
+    bad.checkpoint.as_mut().unwrap().markdown.push('x');
+    compare(&m, &bad);
+    assert_eq!(m.revalidate_source(&bad).err().unwrap().0, "checkpoint_source_mismatch");
+    let mut empty = sealed.clone();
+    let checkpoint = empty.checkpoint.as_mut().unwrap();
+    checkpoint.sources[0].requests.clear();
+    checkpoint.request_count = 0;
+    compare(&m, &empty);
+    assert_eq!(m.revalidate_source(&empty).unwrap().status, Eligibility::NeedsReview);
+    state.execute("UPDATE threads SET model='changed-model'", []).unwrap();
+    compare(&m, &sealed);
+    assert_eq!(m.revalidate_source(&sealed).err().unwrap().0, "source_settings_changed");
+    state.execute("UPDATE threads SET model='authored-model'", []).unwrap();
+    f.thread(&state, "parent");
+    turn(&history, "parent", "parent-turn", "failed", 1, 1699999800);
+    state.execute("INSERT INTO thread_spawn_edges VALUES('parent','source')", []).unwrap();
+    compare(&m, &sealed);
+    assert!(m.revalidate_source(&sealed).is_err(), "fresh ancestry changes must not be cached");
+    m.set_policy(ObserverPolicy { enabled: false, ..Default::default() }).unwrap();
+    compare(&m, &sealed);
+    assert_eq!(m.revalidate_source(&sealed).unwrap().status, Eligibility::Disabled);
+    compare(&m, &bad);
+    assert!(m.revalidate_source(&bad).is_err(), "even disabled projections validate sealed integrity");
+}
+
+
+#[test]
+fn schema_layout_is_reused_only_within_source_snapshot() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    let db = SourceDb::open(&f.home).unwrap();
+    assert_eq!(db.meta("source").unwrap().unwrap().model.as_deref(), Some("authored-model"));
+    assert_eq!(db.latest("source").unwrap().unwrap().id, "turn-1");
+    let state_steps = db.state._budget.get();
+    let history_steps = db.history._budget.get();
+    for _ in 0..32 {
+        assert!(db.meta("source").unwrap().is_some());
+        assert!(db.latest("source").unwrap().is_some());
+    }
+    assert!(db.state._budget.get() >= state_steps);
+    assert!(db.history._budget.get() >= history_steps);
+    state.execute_batch("ALTER TABLE threads DROP COLUMN model; ALTER TABLE threads DROP COLUMN reasoning_effort;").unwrap();
+    history.execute_batch("ALTER TABLE thread_turns DROP COLUMN started_at; UPDATE thread_turns SET status='completed';").unwrap();
+    assert_eq!(db.meta("source").unwrap().unwrap().model.as_deref(), Some("authored-model"));
+    assert_eq!(db.latest("source").unwrap().unwrap().status, "failed", "snapshot must not refresh in place");
+    let fresh = SourceDb::open(&f.home).unwrap();
+    let meta = fresh.meta("source").unwrap().unwrap();
+    assert!(meta.model.is_none());
+    assert!(meta.effort.is_none());
+    let latest = fresh.latest("source").unwrap().unwrap();
+    assert_eq!(latest.status, "completed", "fresh read-only snapshot must see committed WAL rows");
+    assert!(latest.started.is_none());
+    drop(db);
+    drop(fresh);
+    state.execute_batch("ALTER TABLE threads ADD COLUMN model TEXT; UPDATE threads SET model='fresh-model';").unwrap();
+    assert_eq!(SourceDb::open(&f.home).unwrap().meta("source").unwrap().unwrap().model.as_deref(), Some("fresh-model"));
+    state.execute_batch("ALTER TABLE threads RENAME TO hidden_threads; CREATE VIEW threads AS SELECT * FROM hidden_threads;").unwrap();
+    assert!(SourceDb::open(&f.home).is_err(), "cached optional decisions never authorize replacement views");
+}
+
+#[test]
+fn cached_queries_preserve_read_only_policy_and_transaction_budgets() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    let db = SourceDb::open(&f.home).unwrap();
+    for (pragma, expected) in [("query_only", 1), ("temp_store", 2), ("trusted_schema", 0)] {
+        assert_eq!(db.state.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0)).unwrap(), expected);
+    }
+    assert!(db.state.execute("UPDATE threads SET title='forbidden'", []).is_err());
+    assert!(db.meta("source").unwrap().is_some());
+    db.state._budget.set(20_000);
+    let denied = sql(db.state.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) SELECT sum(x) FROM n", [], |r| r.get::<_, i64>(0)));
+    assert_eq!(denied.unwrap_err().0, "source_schema_or_read_unavailable");
+    assert!(db.state._budget.get() > 20_000, "query caching must not reset the shared instruction budget");
+    let fresh = SourceDb::open(&f.home).unwrap();
+    assert!(fresh.meta("source").unwrap().is_some(), "only a new transaction gets a fresh budget");
+    state.execute("UPDATE threads SET title=?1", ["x".repeat(1024 * 1024 + 1)]).unwrap();
+    assert!(SourceDb::open(&f.home).unwrap().meta("source").is_err(), "length cap survives prepare reuse");
+}
+
+#[test]
+fn poll_identity_change_preserves_staged_seen_and_cursor() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 9, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let cursor = m.cursor;
+    let identity = m.identity.clone();
+    f.log("source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    for fail_read in [false, true] {
+        let mut reads = 0;
+        let error = m.poll_at_with_identity(WEEK_MS + 1, |path| {
+            reads += 1;
+            let actual = db_identity(path)?;
+            if reads == 1 { return Ok(actual); }
+            if fail_read { Err(ObserverError("source_identity_unavailable")) }
+            else { Ok(DbIdentity(actual.0, actual.1 ^ 1, actual.2)) }
+        }).unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(error.0, if fail_read {"source_identity_unavailable"} else {"source_database_changed"});
+        assert_eq!(m.cursor, cursor);
+        assert_eq!(m.identity, identity);
+        assert_eq!(m.seen.len(), 1);
+        assert_eq!(m.seen["expired:turn"].count, 9);
+    }
+    assert_eq!(m.poll_at(WEEK_MS + 1).unwrap()[0].occurrences, 1);
+    assert!(!m.seen.contains_key("expired:turn"));
+}
+
+#[test]
 fn source_eligibility_tracks_latest_goals_active_descendants_and_policy() {
     let f = Fixture::new();
     let (state, history, goals) = f.sources();
