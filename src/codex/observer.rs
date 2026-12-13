@@ -78,10 +78,17 @@ impl ReadDb {
                 std::ptr::from_ref(&*budget).cast_mut().cast(),
             );
         }
+        conn.set_prepared_statement_cache_capacity(8);
         Ok(Self {
             conn,
             _budget: budget,
         })
+    }
+    fn query_cached<T>(
+        &self, query: &str, params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.conn.prepare_cached(query)?.query_row(params, read)
     }
     fn require(&self, table: &str, required: &[&str]) -> Result<()> {
         let kind: Option<String> = sql(self
@@ -620,6 +627,10 @@ struct SourceDb {
     history: ReadDb,
     goals: Option<ReadDb>,
     edges: bool,
+    // SQL shapes only: authoritative rows are queried on every call. Cells and
+    // prepared statements die with this fresh read transaction, never a barrier.
+    meta_query: std::cell::OnceCell<Result<String>>,
+    latest_query: std::cell::OnceCell<Result<String>>,
 }
 #[derive(Clone)]
 struct ThreadMeta {
@@ -680,6 +691,8 @@ impl SourceDb {
             history,
             goals,
             edges,
+            meta_query: std::cell::OnceCell::new(),
+            latest_query: std::cell::OnceCell::new(),
         })
     }
     /// Walk direct edge pages in Rust instead of a recursive UNION. SQLite only
@@ -695,7 +708,7 @@ impl SourceDb {
         let mut retained_bytes = 0usize;
         let mut scanned_edges = 0usize;
         while let Some(parent) = queue.pop_front() {
-            let has_oversize: bool = sql(self.state.query_row(
+            let has_oversize: bool = sql(self.state.query_cached(
                 "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?1 AND (child_thread_id IS NULL OR length(CAST(child_thread_id AS BLOB)) > ?2))",
                 rusqlite::params![parent, MAX_DESCENDANT_ID_BYTES as i64],
                 |r| r.get(0),
@@ -705,7 +718,7 @@ impl SourceDb {
             }
             let mut offset = 0i64;
             loop {
-                let mut stmt = sql(self.state.prepare(
+                let mut stmt = sql(self.state.prepare_cached(
                     "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id=?1 AND length(CAST(child_thread_id AS BLOB)) <= ?2 LIMIT ?3 OFFSET ?4",
                 ))?;
                 let mut rows = sql(stmt.query(rusqlite::params![
@@ -753,6 +766,13 @@ impl SourceDb {
     }
 
     fn meta(&self, id: &str) -> Result<Option<ThreadMeta>> {
+        let query = self.meta_query.get_or_init(|| self.meta_sql());
+        let query = query.as_ref().map_err(Clone::clone)?;
+        sql(self.state.query_cached(query, [id], |r| Ok(ThreadMeta {
+            id: r.get(0)?, cwd:r.get(1)?, provider:r.get(2)?, archived:r.get::<_,i64>(3)? != 0, policy:r.get(4)?, approval:r.get(5)?, title:r.get::<_,Option<String>>(6)?.unwrap_or_default(), model:r.get(7)?, effort:r.get(8)?, project:r.get(9)?, history_mode:r.get(10)?, rollout_path:r.get(11)?,
+        })).optional())
+    }
+    fn meta_sql(&self) -> Result<String> {
         let cols = self.state.columns("threads")?;
         let optional = [
             "title",
@@ -773,9 +793,7 @@ impl SourceDb {
             })
             .collect::<Vec<_>>()
             .join(",");
-        sql(self.state.query_row(&format!("SELECT id,cwd,model_provider,archived,sandbox_policy,approval_mode,{fields} FROM threads WHERE id=?1"), [id], |r| Ok(ThreadMeta {
-            id: r.get(0)?, cwd:r.get(1)?, provider:r.get(2)?, archived:r.get::<_,i64>(3)? != 0, policy:r.get(4)?, approval:r.get(5)?, title:r.get::<_,Option<String>>(6)?.unwrap_or_default(), model:r.get(7)?, effort:r.get(8)?, project:r.get(9)?, history_mode:r.get(10)?, rollout_path:r.get(11)?,
-        })).optional())
+        Ok(format!("SELECT id,cwd,model_provider,archived,sandbox_policy,approval_mode,{fields} FROM threads WHERE id=?1"))
     }
     fn ancestry(&self, id: &str) -> Result<Vec<String>> {
         let mut chain = vec![id.to_string()];
@@ -783,7 +801,7 @@ impl SourceDb {
             return Ok(chain);
         }
         loop {
-            let mut stmt = sql(self.state.prepare("SELECT DISTINCT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?1 LIMIT 2"))?;
+            let mut stmt = sql(self.state.prepare_cached("SELECT DISTINCT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?1 LIMIT 2"))?;
             let rows =
                 sql(stmt.query_map([chain.last().expect("nonempty")], |r| r.get::<_, String>(0)))?;
             let parents: Vec<String> = sql(rows.collect())?;
@@ -804,13 +822,13 @@ impl SourceDb {
         }
     }
     fn latest(&self, id: &str) -> Result<Option<Turn>> {
-        let has_started = self
-            .history
-            .columns("thread_turns")?
-            .iter()
-            .any(|v| v == "started_at");
-        let timestamp = if has_started { "started_at" } else { "NULL" };
-        sql(self.history.query_row(&format!("SELECT turn_id,status,{timestamp} FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1"), [id], |r| Ok(Turn { id: r.get(0)?, status: r.get(1)?, started: timestamp_seconds(r.get_ref(2)?) })).optional())
+        let query = self.latest_query.get_or_init(|| {
+            let has_started = self.history.columns("thread_turns")?.iter().any(|v| v == "started_at");
+            let timestamp = if has_started { "started_at" } else { "NULL" };
+            Ok(format!("SELECT turn_id,status,{timestamp} FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1"))
+        });
+        let query = query.as_ref().map_err(Clone::clone)?;
+        sql(self.history.query_cached(query, [id], |r| Ok(Turn { id: r.get(0)?, status: r.get(1)?, started: timestamp_seconds(r.get_ref(2)?) })).optional())
     }
     fn source(&self, id: &str, turn_id: &str) -> Result<SourceDecision> {
         let Some(meta) = self.meta(id)? else {

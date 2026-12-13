@@ -223,6 +223,65 @@ fn source_projection_matches_full_revalidation_without_checkpoint_copy() {
     assert!(m.revalidate_source(&bad).is_err(), "even disabled projections validate sealed integrity");
 }
 
+
+#[test]
+fn schema_layout_is_reused_only_within_source_snapshot() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    let db = SourceDb::open(&f.home).unwrap();
+    assert_eq!(db.meta("source").unwrap().unwrap().model.as_deref(), Some("authored-model"));
+    assert_eq!(db.latest("source").unwrap().unwrap().id, "turn-1");
+    let state_steps = db.state._budget.get();
+    let history_steps = db.history._budget.get();
+    for _ in 0..32 {
+        assert!(db.meta("source").unwrap().is_some());
+        assert!(db.latest("source").unwrap().is_some());
+    }
+    assert!(db.state._budget.get() >= state_steps);
+    assert!(db.history._budget.get() >= history_steps);
+    state.execute_batch("ALTER TABLE threads DROP COLUMN model; ALTER TABLE threads DROP COLUMN reasoning_effort;").unwrap();
+    history.execute_batch("ALTER TABLE thread_turns DROP COLUMN started_at; UPDATE thread_turns SET status='completed';").unwrap();
+    assert_eq!(db.meta("source").unwrap().unwrap().model.as_deref(), Some("authored-model"));
+    assert_eq!(db.latest("source").unwrap().unwrap().status, "failed", "snapshot must not refresh in place");
+    let fresh = SourceDb::open(&f.home).unwrap();
+    let meta = fresh.meta("source").unwrap().unwrap();
+    assert!(meta.model.is_none());
+    assert!(meta.effort.is_none());
+    let latest = fresh.latest("source").unwrap().unwrap();
+    assert_eq!(latest.status, "completed", "fresh read-only snapshot must see committed WAL rows");
+    assert!(latest.started.is_none());
+    drop(db);
+    drop(fresh);
+    state.execute_batch("ALTER TABLE threads ADD COLUMN model TEXT; UPDATE threads SET model='fresh-model';").unwrap();
+    assert_eq!(SourceDb::open(&f.home).unwrap().meta("source").unwrap().unwrap().model.as_deref(), Some("fresh-model"));
+    state.execute_batch("ALTER TABLE threads RENAME TO hidden_threads; CREATE VIEW threads AS SELECT * FROM hidden_threads;").unwrap();
+    assert!(SourceDb::open(&f.home).is_err(), "cached optional decisions never authorize replacement views");
+}
+
+#[test]
+fn cached_queries_preserve_read_only_policy_and_transaction_budgets() {
+    let f = Fixture::new();
+    let (state, history, _) = f.sources();
+    f.thread(&state, "source");
+    turn(&history, "source", "turn-1", "failed", 1, 1699999900);
+    let db = SourceDb::open(&f.home).unwrap();
+    for (pragma, expected) in [("query_only", 1), ("temp_store", 2), ("trusted_schema", 0)] {
+        assert_eq!(db.state.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0)).unwrap(), expected);
+    }
+    assert!(db.state.execute("UPDATE threads SET title='forbidden'", []).is_err());
+    assert!(db.meta("source").unwrap().is_some());
+    db.state._budget.set(20_000);
+    let denied = sql(db.state.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) SELECT sum(x) FROM n", [], |r| r.get::<_, i64>(0)));
+    assert_eq!(denied.unwrap_err().0, "source_schema_or_read_unavailable");
+    assert!(db.state._budget.get() > 20_000, "query caching must not reset the shared instruction budget");
+    let fresh = SourceDb::open(&f.home).unwrap();
+    assert!(fresh.meta("source").unwrap().is_some(), "only a new transaction gets a fresh budget");
+    state.execute("UPDATE threads SET title=?1", ["x".repeat(1024 * 1024 + 1)]).unwrap();
+    assert!(SourceDb::open(&f.home).unwrap().meta("source").is_err(), "length cap survives prepare reuse");
+}
+
 #[test]
 fn source_eligibility_tracks_latest_goals_active_descendants_and_policy() {
     let f = Fixture::new();
