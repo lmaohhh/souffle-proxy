@@ -78,3 +78,56 @@ async fn native_recovers_h2_h3() {
 async fn codex_recovers_h2_h3() {
     recover(true).await;
 }
+
+const SSE: &str = "text/event-stream; charset=utf-8";
+const STREAM: &str = r#"{"input":[{"role":"user","content":"authored streaming loop"}],"stream":true,"session_id":"stream-seed"}"#;
+
+fn loop_frame() -> String {
+    format!("event: error\r\ndata: {{\"message\":\"HTTP 400: {DIAGNOSTIC}\"}}\r\n\r\n")
+}
+
+async fn stream_recovery(codex: bool) {
+    for http3 in [false, true] {
+        let success = Reply {
+            status: 200,
+            headers: vec![("content-type", SSE)],
+            chunks: vec![Bytes::from_static(completed().as_bytes())],
+        };
+        let (state, captured, _peer) = fixture(
+            http3,
+            codex,
+            vec![bad_request(SSE, &loop_frame()), success],
+            2,
+        )
+        .await;
+        let response = build_router(state)
+            .oneshot(request("/responses", STREAM))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "codex={codex} h3={http3} submissions={}",
+            captured.lock().unwrap().len()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            completed()
+        );
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].body, records[1].body);
+    }
+}
+
+#[tokio::test]
+async fn native_error_only_sse_h2_h3() {
+    stream_recovery(false).await;
+}
+
+#[tokio::test]
+async fn codex_error_only_sse_h2_h3() {
+    stream_recovery(true).await;
+}

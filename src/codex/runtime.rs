@@ -446,8 +446,8 @@ pub(crate) async fn dispatch(
                     .await
                     {
                         preflight::Decision::Retry(limit) => kind = Some(limit),
-                        // Complete recognized ordinary errors retain native
-                        // status policy, without a new SSE error-code blacklist.
+                        // Even a matching error frame needs a clean, error-only EOF.
+                        preflight::Decision::LoopOnly => loop_error = loop_eligible,
                         preflight::Decision::ErrorOnly => {},
                         preflight::Decision::TimedOut => {
                             timed_out = true;

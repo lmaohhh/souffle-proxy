@@ -13,7 +13,7 @@ pub(crate) fn eligible(status: StatusCode, headers: &HeaderMap) -> bool {
 }
 
 // Match the whole diagnostic, not a substring of arbitrary error or model text.
-fn diagnostic(text: &str) -> bool {
+pub(crate) fn diagnostic(text: &str) -> bool {
     if text.len() > 384 {
         return false;
     }
@@ -80,7 +80,11 @@ pub(crate) fn plain(bytes: &[u8]) -> bool {
 
 pub(crate) fn matches_body(headers: &HeaderMap, bytes: &[u8]) -> bool {
     if super::is_event_stream(headers) {
-        return false;
+        // Ordinary Create already owns the complete bounded error body here.
+        use crate::codex::preflight::{Decision, Inspector};
+        let mut inspector = Inspector::default();
+        return inspector.feed(bytes, crate::ERROR_BODY_CAP).is_none()
+            && inspector.finish() == Decision::LoopOnly;
     }
     plain(bytes) || serde_json::from_slice(bytes).is_ok_and(|value| envelope(&value))
 }

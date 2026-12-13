@@ -10,14 +10,14 @@ use std::time::Duration;
 pub(crate) const PREFIX_CAP: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, PrefixLimit, TimedOut }
+pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, LoopOnly, PrefixLimit, TimedOut }
 
 #[derive(Default)]
 pub(crate) struct Inspector {
     pending: Vec<u8>,
     scan: usize,
     decision: Option<Decision>,
-    ordinary_error: bool,
+    ordinary_error: Option<Decision>,
     ordinary_closed: bool,
     #[cfg(test)]
     scanned_bytes: usize,
@@ -51,16 +51,23 @@ impl Inspector {
             consumed = end;
             self.scan = end;
             match decision {
-                Some(Decision::ErrorOnly) if self.ordinary_closed => {
+                Some(Decision::ErrorOnly | Decision::LoopOnly) if self.ordinary_closed => {
                     self.decision = Some(Decision::Continue);
                 }
-                Some(Decision::ErrorOnly) => self.ordinary_error = true,
+                Some(error @ (Decision::ErrorOnly | Decision::LoopOnly)) => {
+                    // Mixed diagnostics can still prove ordinary HTTP errors, but
+                    // never the narrow upstream-loop exception for HTTP 400.
+                    self.ordinary_error = Some(match self.ordinary_error {
+                        None | Some(Decision::LoopOnly) => error,
+                        _ => Decision::ErrorOnly,
+                    });
+                }
                 Some(decision) => {
                     // Once an ordinary error starts EOF inspection, a later
                     // different failure is not a proven error-only envelope.
-                    self.decision = Some(if self.ordinary_error { Decision::Continue } else { decision });
+                    self.decision = Some(if self.ordinary_error.is_some() { Decision::Continue } else { decision });
                 }
-                None if self.ordinary_error && self.ordinary_closed => {
+                None if self.ordinary_error.is_some() && self.ordinary_closed => {
                     self.decision = Some(Decision::Continue);
                 }
                 None => {}
@@ -76,10 +83,12 @@ impl Inspector {
         if self.decision.is_none() && self.pending.len() >= cap { self.decision = Some(Decision::PrefixLimit); }
         self.decision
     }
-    fn finish(&self) -> Decision {
+    pub(crate) fn finish(&self) -> Decision {
         // A complete frame is not a complete body. EOF is necessary: a later
         // substantive/unknown/malformed event must still be able to close replay.
-        if self.pending.is_empty() && self.ordinary_error && !self.ordinary_closed && self.decision.is_none() { return Decision::ErrorOnly; }
+        if self.pending.is_empty() && !self.ordinary_closed && self.decision.is_none() {
+            return self.ordinary_error.unwrap_or(Decision::Continue);
+        }
         Decision::Continue
     }
 }
@@ -87,7 +96,7 @@ impl Inspector {
 /// Only the explicit SSE error grammar with a known error-descriptor shape is
 /// eligible for ordinary status retry. Unknown fields/types never become safe
 /// merely because they contain an error key. No error-code allow/deny list here.
-fn ordinary_error(event: &Value, direct_error: bool) -> Option<()> {
+fn ordinary_error(event: &Value, direct_error: bool) -> Option<&serde_json::Map<String, Value>> {
     let fields = event.as_object()?;
     if !direct_error && fields.get("type").and_then(Value::as_str) != Some("error") { return None; }
     let descriptor = if let Some(error) = fields.get("error") {
@@ -100,7 +109,7 @@ fn ordinary_error(event: &Value, direct_error: bool) -> Option<()> {
         || descriptor.values().any(|value| !value.is_null() && !value.is_string())
         || !["code", "message"].iter().any(|key| descriptor.get(*key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
     { return None; }
-    Some(())
+    Some(descriptor)
 }
 
 fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
@@ -128,9 +137,13 @@ fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
     // Existing reactive source grammar is unchanged. The new ordinary-error
     // permission additionally requires a recognized SSE event name (or the
     // default message event), not an unknown named carrier with error-like data.
-    if named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message")
-        && ordinary_error(&event, direct_error).is_some()
-    { return Some(Decision::ErrorOnly); }
+    if named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message") {
+        if let Some(error) = ordinary_error(&event, direct_error) {
+            let loop_error = error.get("message").and_then(Value::as_str)
+                .is_some_and(crate::responses::upstream_loop::diagnostic);
+            return Some(if loop_error { Decision::LoopOnly } else { Decision::ErrorOnly });
+        }
+    }
     let typ = event.get("type").and_then(Value::as_str).unwrap_or("");
     let empty_text = |v: &Value| v.get("type").and_then(Value::as_str) == Some("output_text")
         && v.get("text").is_none_or(|t| t.is_null() || t == "" || t == false || t == 0);
