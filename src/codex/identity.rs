@@ -8,6 +8,12 @@ use http::{HeaderMap, HeaderValue};
 use serde_json::value::RawValue;
 use std::collections::VecDeque;
 
+#[cfg(test)]
+thread_local! {
+    // Only original-input parse observations; no runtime counters or raw retention.
+    pub(super) static ORIGINAL_PARSE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const SESSION_HEADERS: [&str; 4] = [
     "session_id",
     "x-session-id",
@@ -119,13 +125,13 @@ impl Js {
             Self::Object(_) => "[object Object]".encode_utf16().collect(),
         })
     }
-    pub(super) fn stringify_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+    fn serialized_size_bounded(&self, max: usize) -> Result<usize, String> {
         fn string_len(units: &[u16], max: usize) -> Result<usize, String> {
             let mut size = 2usize;
             for c in char::decode_utf16(units.iter().copied()) {
                 let n = match c {
                     Err(_) => 6,
-                    Ok('"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t') => 2,
+                    Ok('"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\u{d}' | '\t') => 2,
                     Ok(c) if c < ' ' => 6,
                     Ok(c) => c.len_utf8(),
                 };
@@ -176,10 +182,13 @@ impl Js {
             }
             Ok(total)
         }
-        size(self, max)?;
+        size(self, max)
+    }
+    pub(super) fn stringify_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+        self.serialized_size_bounded(max)?;
         Ok(self.stringify(stable))
     }
-    pub(super) fn stringify(&self, stable: bool) -> String {
+    fn render(&self, stable: bool, out: &mut String) {
         fn quote(units: &[u16], out: &mut String) {
             use std::fmt::Write;
             out.push('"');
@@ -190,7 +199,7 @@ impl Js {
                     Ok('\u{8}') => out.push_str("\\b"),
                     Ok('\u{c}') => out.push_str("\\f"),
                     Ok('\n') => out.push_str("\\n"),
-                    Ok('\r') => out.push_str("\\r"),
+                    Ok('\u{d}') => out.push_str("\\r"),
                     Ok('\t') => out.push_str("\\t"),
                     Ok(c) if c < ' ' => {
                         let _ = write!(out, "\\u{:04x}", c as u32);
@@ -208,45 +217,65 @@ impl Js {
             let n = s.parse::<u32>().ok()?;
             (n != u32::MAX && n.to_string() == s).then_some(n)
         }
-        fn render(value: &Js, stable: bool, out: &mut String) {
-            match value {
-                Js::Null => out.push_str("null"),
-                Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-                Js::Number(v) => out.push_str(&js_number(*v)),
-                Js::String(s) => quote(s, out),
-                Js::Array(items) => {
-                    out.push('[');
-                    for (i, value) in items.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        render(value, stable, out);
+        match self {
+            Js::Null => out.push_str("null"),
+            Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            Js::Number(v) => out.push_str(&js_number(*v)),
+            Js::String(s) => quote(s, out),
+            Js::Array(items) => {
+                out.push('[');
+                for (i, value) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
                     }
-                    out.push(']');
+                    value.render(stable, out);
                 }
-                Js::Object(fields) => {
-                    let mut order: Vec<usize> = (0..fields.len()).collect();
-                    if stable {
-                        order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
-                    } else {
-                        order.sort_by_key(|&i| index(&fields[i].0).map_or((1, 0), |n| (0, n)));
-                    }
-                    out.push('{');
-                    for (i, &n) in order.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        quote(&fields[n].0, out);
-                        out.push(':');
-                        render(&fields[n].1, stable, out);
-                    }
-                    out.push('}');
+                out.push(']');
+            }
+            Js::Object(fields) => {
+                let mut order: Vec<usize> = (0..fields.len()).collect();
+                if stable {
+                    order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
+                } else {
+                    order.sort_by_key(|&i| index(&fields[i].0).map_or((1, 0), |n| (0, n)));
                 }
+                out.push('{');
+                for (i, &n) in order.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    quote(&fields[n].0, out);
+                    out.push(':');
+                    fields[n].1.render(stable, out);
+                }
+                out.push('}');
             }
         }
+    }
+    pub(super) fn stringify(&self, stable: bool) -> String {
         let mut result = String::new();
-        render(self, stable, &mut result);
+        self.render(stable, &mut result);
         result
+    }
+    pub(super) fn canonical_digest(&self, stable: bool) -> String {
+        digest(self.stringify(stable).as_bytes())
+    }
+    pub(super) fn digest_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
+        self.serialized_size_bounded(max)?;
+        Ok(self.canonical_digest(stable))
+    }
+    pub(super) fn digest_array<'a>(items: impl IntoIterator<Item = &'a Js>, stable: bool) -> String {
+        // Borrow the conceptual array: no recursive UTF16/object/value clones.
+        // A bulk String digest is intentionally retained: bounded streaming SHA
+        // staging was measured and rejected for higher CPU on authored arrays.
+        let mut out = String::new();
+        out.push('[');
+        for (index, value) in items.into_iter().enumerate() {
+            if index > 0 { out.push(','); }
+            value.render(stable, &mut out);
+        }
+        out.push(']');
+        digest(out.as_bytes())
     }
     pub(super) fn parse(raw: &str) -> Result<Self, String> {
         // Same body ceiling as existing native ingress; explicitly refuse view
@@ -473,6 +502,27 @@ fn js_number(n: f64) -> String {
     out
 }
 
+/// Worker-local original input/view pair. The raw borrow pins the exact
+/// immutable source association; only its Js view moves into history. No Clone
+/// implementation: a plan cannot accidentally multiply the aggregate tree.
+pub(crate) struct OriginalInput<'a> {
+    raw: Option<&'a RawValue>,
+    view: Option<Js>,
+}
+impl OriginalInput<'_> {
+    pub(super) fn into_view(self, input: &RawValue) -> Result<Js, String> {
+        match (self.raw, self.view) {
+            (Some(raw), Some(view)) if raw.get() == input.get() => Ok(view),
+            _ => Err("history original input association changed".into()),
+        }
+    }
+}
+fn parse_original(input: &RawValue) -> Result<Js, String> {
+    #[cfg(test)]
+    ORIGINAL_PARSE_WORK.with(|work| work.set(work.get() + 1));
+    Js::parse(input.get())
+}
+
 #[derive(Clone)]
 pub(crate) struct Context {
     key: String,
@@ -523,10 +573,32 @@ impl AliasState {
         headers: &HeaderMap,
         upstream: &str,
     ) -> Result<Option<Context>, String> {
-        let Some(input) = body.get("input") else {
-            return Ok(None);
+        Self::context_with_input(body, headers, upstream).map(|(context, _)| context)
+    }
+    /// Same admission/error order as context: parse original input FIRST,
+    /// before stored-conversation controls, session carriers, auth and model.
+    /// Consume the returned token only after history scope succeeds, on a fresh
+    /// clone of this exact immutable body; never memoize it across attempts.
+    pub(crate) fn context_with_input<'a>(
+        body: &'a RawMap,
+        headers: &HeaderMap,
+        upstream: &str,
+    ) -> Result<(Option<Context>, OriginalInput<'a>), String> {
+        let raw = body.get("input").map(Box::as_ref);
+        let original = OriginalInput {
+            raw,
+            view: raw.map(parse_original).transpose()?,
         };
-        let history = Js::parse(input.get())?;
+        let context = Self::context_from_view(body, headers, upstream, original.view.as_ref())?;
+        Ok((context, original))
+    }
+    fn context_from_view(
+        body: &RawMap,
+        headers: &HeaderMap,
+        upstream: &str,
+        history: Option<&Js>,
+    ) -> Result<Option<Context>, String> {
+        let Some(history) = history else { return Ok(None); };
         let Some(items) = history.array().filter(|a| !a.is_empty()) else {
             return Ok(None);
         };
@@ -616,7 +688,7 @@ impl AliasState {
             seed,
         ]);
         Ok(Some(Context {
-            key: digest(scope.stringify_bounded(false, 64 * 1024 * 1024)?.as_bytes()),
+            key: scope.digest_bounded(false, 64 * 1024 * 1024)?,
             original,
             active: None,
             rotated: false,
@@ -837,6 +909,23 @@ fn raw_string(value: &str) -> Result<Box<RawValue>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optimization_h3_borrowed_canonical_array_golden() {
+        let values = vec![
+            Js::parse(r#"{"10":1e21,"2":1e-6,"dup":1,"dup":2,"\ud800":"\udfff","💡":-0,"":1e999,"n":9007199254740993}"#).unwrap(),
+            Js::parse(r#"[null,true,false,1e-7,1e20,1e23,"a\nb\t\u0001\\\""]"#).unwrap(),
+        ];
+        for stable in [false, true] {
+            let owned = Js::Array(values.clone()).stringify(stable);
+            assert_eq!(Js::digest_array(values.iter(), stable), digest(owned.as_bytes()));
+            for value in &values {
+                assert_eq!(value.canonical_digest(stable), digest(value.stringify(stable).as_bytes()));
+                assert_eq!(value.digest_bounded(stable, 1), Err("codex JSON serialization exceeds bound".into()));
+            }
+        }
+        assert_eq!(Js::digest_array(std::iter::empty::<&Js>(), true), digest(b"[]"));
+    }
+
     #[test]
     fn explicit_context_precedes_fallback() {
         let body = serde_json::from_str(r#"{"model":"synthetic","input":[{"role":"user","content":"authored"}],"prompt_cache_key":"cache"}"#).unwrap();
