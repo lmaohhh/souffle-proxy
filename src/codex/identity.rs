@@ -188,8 +188,9 @@ impl Js {
         self.serialized_size_bounded(max)?;
         Ok(self.stringify(stable))
     }
-    fn render(&self, stable: bool, out: &mut impl CanonicalOutput) {
-        fn quote(units: &[u16], out: &mut impl CanonicalOutput) {
+    fn render(&self, stable: bool, out: &mut String) {
+        fn quote(units: &[u16], out: &mut String) {
+            use std::fmt::Write;
             out.push('"');
             for ch in char::decode_utf16(units.iter().copied()) {
                 match ch {
@@ -216,7 +217,7 @@ impl Js {
             let n = s.parse::<u32>().ok()?;
             (n != u32::MAX && n.to_string() == s).then_some(n)
         }
-        fn render(value: &Js, stable: bool, out: &mut impl CanonicalOutput) {
+        fn render(value: &Js, stable: bool, out: &mut String) {
             match value {
                 Js::Null => out.push_str("null"),
                 Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
@@ -260,24 +261,24 @@ impl Js {
         result
     }
     pub(super) fn canonical_digest(&self, stable: bool) -> String {
-        let mut out = CanonicalHash::new();
-        self.render(stable, &mut out);
-        out.finish()
+        digest(self.stringify(stable).as_bytes())
     }
     pub(super) fn digest_bounded(&self, stable: bool, max: usize) -> Result<String, String> {
-        // Preserve the complete preflight and its original rejection order.
         self.serialized_size_bounded(max)?;
         Ok(self.canonical_digest(stable))
     }
     pub(super) fn digest_array<'a>(items: impl IntoIterator<Item = &'a Js>, stable: bool) -> String {
-        let mut out = CanonicalHash::new();
+        // Borrow the conceptual array: no recursive UTF16/object/value clones.
+        // A bulk String digest is intentionally retained: bounded streaming SHA
+        // staging was measured and rejected for higher CPU on authored arrays.
+        let mut out = String::new();
         out.push('[');
         for (index, value) in items.into_iter().enumerate() {
             if index > 0 { out.push(','); }
             value.render(stable, &mut out);
         }
         out.push(']');
-        out.finish()
+        digest(out.as_bytes())
     }
     pub(super) fn parse(raw: &str) -> Result<Self, String> {
         // Same body ceiling as existing native ingress; explicitly refuse view
@@ -449,60 +450,7 @@ impl Js {
     }
 }
 
-// String and SHA consume the same exact JS canonical byte emitter. Buffer
-// small punctuation/UTF16 writes so SHA never receives pathological per-byte updates.
-trait CanonicalOutput: std::fmt::Write {
-    fn push(&mut self, value: char) {
-        self.write_char(value).expect("infallible canonical sink");
-    }
-    fn push_str(&mut self, value: &str) {
-        self.write_str(value).expect("infallible canonical sink");
-    }
-}
-impl<T: std::fmt::Write> CanonicalOutput for T {}
-struct CanonicalHash {
-    context: ring::digest::Context,
-    buffer: [u8; 8192],
-    used: usize,
-}
-impl CanonicalHash {
-    fn new() -> Self {
-        Self { context: ring::digest::Context::new(&ring::digest::SHA256), buffer: [0; 8192], used: 0 }
-    }
-    fn flush(&mut self) {
-        self.context.update(&self.buffer[..self.used]);
-        self.used = 0;
-    }
-    fn finish(mut self) -> String {
-        self.flush();
-        let hash = self.context.finish();
-        let mut out = String::with_capacity(64);
-        use std::fmt::Write;
-        for byte in hash.as_ref() { let _ = write!(out, "{byte:02x}"); }
-        out
-    }
-}
-impl std::fmt::Write for CanonicalHash {
-    fn write_char(&mut self, ch: char) -> std::fmt::Result {
-        let size = ch.len_utf8();
-        if self.buffer.len() - self.used < size { self.flush(); }
-        ch.encode_utf8(&mut self.buffer[self.used..self.used + size]);
-        self.used += size;
-        Ok(())
-    }
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        if text.len() > self.buffer.len() - self.used {
-            self.flush();
-        }
-        if text.len() >= self.buffer.len() {
-            self.context.update(text.as_bytes());
-        } else {
-            self.buffer[self.used..self.used + text.len()].copy_from_slice(text.as_bytes());
-            self.used += text.len();
-        }
-        Ok(())
-    }
-}
+
 
 fn js_number(n: f64) -> String {
     if !n.is_finite() {
