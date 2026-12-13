@@ -568,6 +568,7 @@ impl AliasState {
         })
     }
     /// Pure discovery, no epoch, credential allocation or counter mutation.
+    #[cfg_attr(not(test), expect(dead_code, reason = "standalone compatibility discovery; runtime shares its input view"))]
     pub(crate) fn context(
         body: &RawMap,
         headers: &HeaderMap,

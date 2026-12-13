@@ -585,6 +585,7 @@ impl RecoveryCandidate {
     }
     /// Deserialization validates bindings, NOT authorization. Re-assess current
     /// source/policy immediately before each parent's sealed send boundary.
+    #[cfg_attr(not(test), expect(dead_code, reason = "borrowed compatibility parser; owning recovery callers move JSON"))]
     pub(crate) fn from_json(value: &Value) -> Result<Self> {
         Self::from_owned_json(value.clone())
     }
@@ -1062,6 +1063,7 @@ impl Monitor {
         let current = self.revalidate_decision(sealed)?;
         Ok(SourceDecision { status: current.status, reason: current.reason, source: current.source })
     }
+    #[cfg_attr(not(test), expect(dead_code, reason = "full compatibility projection; send barriers require only current source"))]
     pub(crate) fn revalidate(&self, sealed: &RecoveryCandidate) -> Result<RecoveryCandidate> {
         let mut current = self.revalidate_decision(sealed)?;
         if current.status == Eligibility::Eligible {
