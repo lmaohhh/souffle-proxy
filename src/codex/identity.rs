@@ -483,6 +483,13 @@ impl CanonicalHash {
     }
 }
 impl std::fmt::Write for CanonicalHash {
+    fn write_char(&mut self, ch: char) -> std::fmt::Result {
+        let size = ch.len_utf8();
+        if self.buffer.len() - self.used < size { self.flush(); }
+        ch.encode_utf8(&mut self.buffer[self.used..self.used + size]);
+        self.used += size;
+        Ok(())
+    }
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         if text.len() > self.buffer.len() - self.used {
             self.flush();
