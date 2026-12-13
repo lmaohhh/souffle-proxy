@@ -2,7 +2,7 @@
 use super::{
     controller::{self, Allowance, LimitKind},
     history,
-    identity::{AliasState, Context},
+    identity::{AliasState, Context, OriginalInput},
     preflight, RawMap,
 };
 use crate::{
@@ -145,18 +145,27 @@ struct DiscoveryMemo {
     discoveries: usize,
 }
 impl DiscoveryMemo {
+    #[cfg(test)]
     fn discover(
         &mut self,
         original: &Arc<RawMap>,
         headers: &HeaderMap,
         target: &str,
     ) -> Result<Discovery, String> {
+        self.discover_with_input(original, headers, target).map(|(discovery, _)| discovery)
+    }
+    fn discover_with_input<'a>(
+        &mut self,
+        original: &'a Arc<RawMap>,
+        headers: &HeaderMap,
+        target: &str,
+    ) -> Result<(Discovery, Option<OriginalInput<'a>>), String> {
         if let Some(entry) = &self.entry {
             if Arc::ptr_eq(&entry.original, original)
                 && entry.headers == *headers
                 && entry.target == target
             {
-                return Ok(entry.discovery.clone());
+                return Ok((entry.discovery.clone(), None));
             }
         }
         // Release the previous key/result before allocating a replacement. A
@@ -165,7 +174,7 @@ impl DiscoveryMemo {
         #[cfg(test)]
         { self.discoveries += 1; }
         // Preserve alias-before-history scope admission/error order.
-        let context = AliasState::context(original, headers, target)?;
+        let (context, input) = AliasState::context_with_input(original, headers, target)?;
         let scope = history::scope(original, headers, target)?;
         let discovery = Discovery { context, scope };
         self.entry = Some(DiscoveryEntry {
@@ -174,7 +183,8 @@ impl DiscoveryMemo {
             target: target.to_owned(),
             discovery: discovery.clone(),
         });
-        Ok(discovery)
+        // The original-input view is consumed in this worker only; never memoized.
+        Ok((discovery, Some(input)))
     }
 }
 
@@ -188,12 +198,16 @@ fn plan_in_worker(
 ) -> Result<(RawMap, HeaderMap, Option<Context>, DiscoveryMemo), String> {
     // Discovery reads the immutable request. Only the admitted worker may
     // clone the mutable attempt, after its first cancellation check.
-    let Discovery { context, scope } = memo.discover(original, &headers, target)?;
+    let (Discovery { context, scope }, input) = memo.discover_with_input(original, &headers, target)?;
     let mut body = clone_original(original);
-    history
-        .lock()
-        .map_err(|_| "Codex history state unavailable")?
-        .transform_guarded(&mut body, &scope, super::now_ms(), cancelled)?;
+    {
+        let mut history = history.lock().map_err(|_| "Codex history state unavailable")?;
+        let now = super::now_ms();
+        match input {
+            Some(input) => history.transform_guarded_with_input(&mut body, &scope, now, cancelled, input)?,
+            None => history.transform_guarded(&mut body, &scope, now, cancelled)?,
+        };
+    }
     if cancelled.load(Ordering::Acquire) {
         return Err("Codex transform canceled".to_string());
     }
@@ -912,6 +926,28 @@ mod tests {
             assert_eq!(cpu.available_permits(), 1);
         });
         assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+    }
+
+    #[test]
+    fn plan_shares_only_miss_parse_and_keeps_hit_history_fresh() {
+        let original: RawMap = serde_json::from_str(r#"{"model":"shared-plan","input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"latest"}]}"#).unwrap();
+        let original = Arc::new(original);
+        let before = serde_json::to_vec(&*original).unwrap();
+        let history = Mutex::new(history::History::new());
+        let cancel = AtomicBool::new(false);
+        let target = "https://shared-plan.authored.invalid/v1";
+        let mut memo = DiscoveryMemo::default();
+        for (attempt, endpoint) in [target, target, "https://other-shared-plan.authored.invalid/v1"].into_iter().enumerate() {
+            super::super::identity::ORIGINAL_PARSE_WORK.with(|work| work.set(0));
+            let (body, _, context, next) = plan_in_worker(&original, HeaderMap::new(), endpoint, memo, &history, &cancel).unwrap();
+            memo = next;
+            assert!(context.is_some());
+            assert_ne!(body["input"].get(), original["input"].get());
+            assert_eq!(memo.discoveries, if attempt < 2 { 1 } else { 2 });
+            super::super::identity::ORIGINAL_PARSE_WORK.with(|work| assert_eq!(work.get(), 1,
+                "miss shares discovery input; hit still constructs fresh current-history view"));
+            assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+        }
     }
 
 }
