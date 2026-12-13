@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn fragmented_delimiter_search_visits_each_byte_a_bounded_number_of_times() {
-        let frame = [b"data: ".as_slice(), &vec![b'x'; 8192], b"\r\n\r\n"].concat();
+        let frame = [b"data: ".as_slice(), &vec![b'x'; PREFIX_CAP - 10], b"\r\n\r\n"].concat();
         let mut inspector = Inspector::default();
         for byte in &frame { inspector.feed(std::slice::from_ref(byte), PREFIX_CAP); }
         assert_eq!(inspector.decision, Some(Decision::Continue));
