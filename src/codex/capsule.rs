@@ -636,12 +636,20 @@ fn is_stage(s: &str) -> bool {
 }
 fn json_hash(v: &Value) -> Result<String, String> {
     validate_value(v, CHECKPOINT_DECODED, 0)?;
-    let mut writer = BoundedVec { bytes: Vec::new(), limit: CHECKPOINT_DECODED };
+    let mut writer = BoundedVec {
+        bytes: Vec::new(),
+        limit: CHECKPOINT_DECODED,
+    };
     serde_json::to_writer(&mut writer, v).map_err(|_| "capsule hash serialization limit")?;
     Ok(super::digest(&writer.bytes))
 }
 // Release-dependency A/B rejected the stream's CPU cost on escaped/many-node
 // JSON. Keep the exact alternative only for bounded regression/probe coverage.
+#[cfg(test)]
+fn streamed_json_hash(v: &Value) -> Result<String, String> {
+    validate_value(v, CHECKPOINT_DECODED, 0)?;
+    serialized_hash(v, CHECKPOINT_DECODED)
+}
 #[cfg(test)]
 fn serialized_hash(v: &impl Serialize, limit: usize) -> Result<String, String> {
     let mut writer = BoundedDigest::new(limit);
@@ -941,7 +949,7 @@ mod tests {
         for value in values {
             let reference = bounded_json_hash_reference(&value);
             assert_eq!(json_hash(&value), reference);
-            assert_eq!(serialized_hash(&value, CHECKPOINT_DECODED), reference);
+            assert_eq!(streamed_json_hash(&value), reference);
         }
     }
 
@@ -951,14 +959,16 @@ mod tests {
             let value = Value::String("x".repeat(length));
             let actual = json_hash(&value);
             assert_eq!(actual, bounded_json_hash_reference(&value));
-            assert_eq!(serialized_hash(&value, CHECKPOINT_DECODED), actual);
+            assert_eq!(streamed_json_hash(&value), actual);
             assert_eq!(actual.is_ok(), length + 2 <= CHECKPOINT_DECODED);
         }
         let escaped = Value::String("\u{0000}".repeat(CHECKPOINT_DECODED / 6 + 1));
         assert_eq!(json_hash(&escaped).unwrap_err(), "capsule hash serialization limit");
+        assert_eq!(streamed_json_hash(&escaped), json_hash(&escaped));
         let mut deep = Value::Null;
         for _ in 0..120 { deep = Value::Array(vec![deep]); }
         assert_eq!(json_hash(&deep).unwrap_err(), "capsule JSON work/depth limit");
+        assert_eq!(streamed_json_hash(&deep), json_hash(&deep));
     }
 
 
