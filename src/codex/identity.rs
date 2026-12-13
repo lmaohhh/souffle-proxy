@@ -199,7 +199,7 @@ impl Js {
                     Ok('\u{8}') => out.push_str("\\b"),
                     Ok('\u{c}') => out.push_str("\\f"),
                     Ok('\n') => out.push_str("\\n"),
-                    Ok('\u{d}') => { out.push('\\'); out.push('r'); }
+                    Ok('\u{d}') => out.push_str("\\r"),
                     Ok('\t') => out.push_str("\\t"),
                     Ok(c) if c < ' ' => {
                         let _ = write!(out, "\\u{:04x}", c as u32);
@@ -218,38 +218,38 @@ impl Js {
             (n != u32::MAX && n.to_string() == s).then_some(n)
         }
         match self {
-                Js::Null => out.push_str("null"),
-                Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-                Js::Number(v) => out.push_str(&js_number(*v)),
-                Js::String(s) => quote(s, out),
-                Js::Array(items) => {
-                    out.push('[');
-                    for (i, value) in items.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        value.render(stable, out);
+            Js::Null => out.push_str("null"),
+            Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            Js::Number(v) => out.push_str(&js_number(*v)),
+            Js::String(s) => quote(s, out),
+            Js::Array(items) => {
+                out.push('[');
+                for (i, value) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
                     }
-                    out.push(']');
+                    value.render(stable, out);
                 }
-                Js::Object(fields) => {
-                    let mut order: Vec<usize> = (0..fields.len()).collect();
-                    if stable {
-                        order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
-                    } else {
-                        order.sort_by_key(|&i| index(&fields[i].0).map_or((1, 0), |n| (0, n)));
-                    }
-                    out.push('{');
-                    for (i, &n) in order.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        quote(&fields[n].0, out);
-                        out.push(':');
-                        fields[n].1.render(stable, out);
-                    }
-                    out.push('}');
+                out.push(']');
+            }
+            Js::Object(fields) => {
+                let mut order: Vec<usize> = (0..fields.len()).collect();
+                if stable {
+                    order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
+                } else {
+                    order.sort_by_key(|&i| index(&fields[i].0).map_or((1, 0), |n| (0, n)));
                 }
+                out.push('{');
+                for (i, &n) in order.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    quote(&fields[n].0, out);
+                    out.push(':');
+                    fields[n].1.render(stable, out);
+                }
+                out.push('}');
+            }
         }
     }
     pub(super) fn stringify(&self, stable: bool) -> String {
@@ -446,8 +446,6 @@ impl Js {
         Ok(value)
     }
 }
-
-
 
 fn js_number(n: f64) -> String {
     if !n.is_finite() {

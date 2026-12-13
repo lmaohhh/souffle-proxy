@@ -1153,6 +1153,32 @@ fn fold(items: &[Item], cancel: &AtomicBool) -> Result<Option<Vec<Item>>, String
 mod tests {
     use super::*;
     #[test]
+    fn optimization_h5_preserves_distinct_original_parse_admission_order() {
+        use super::super::identity::AliasState;
+        let source = format!("[{{{}}}]", std::iter::repeat_n("\"unknown\":null",262_145).collect::<Vec<_>>().join(","));
+        let mut original = RawMap::new();
+        original.insert("input".into(), RawValue::from_string(source).unwrap());
+        original.insert("conversation".into(), RawValue::from_string("{}".into()).unwrap());
+        let headers = http::HeaderMap::new();
+        assert_eq!(History::new().transform(&mut original.clone(),"s",1),Ok(false),
+            "standalone history's stored-conversation gate precedes input parsing");
+        for shared in [false,true] {
+            let error = if shared {
+                AliasState::context_with_input(&original,&headers,"x").err().unwrap()
+            } else { AliasState::context(&original,&headers,"x").err().unwrap() };
+            assert_eq!(error,"codex JSON view exceeds structural bound",
+                "identity parses aggregate original input before stored conversation");
+        }
+        let mut planner = History::new();
+        let mut body = original.clone();
+        assert_eq!(planner.transform_guarded(&mut body,&"s".repeat(4097),1,&AtomicBool::new(true)),Err("history transform canceled".into()));
+        assert_eq!(planner.transform_guarded(&mut body,&"s".repeat(4097),1,&AtomicBool::new(false)),Err("history scope exceeds bound".into()));
+        assert_eq!(body["input"].get(), original["input"].get());
+        assert!(planner.entries.is_empty());
+    }
+
+
+    #[test]
     fn optimization_h1_hashes_immutable_items_once_through_corrupt_retry() {
         let source: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"},{"role":"developer","content":"native"},{"role":"user","content":"current"}]}"#).unwrap();
         let mut planner = History::new();
