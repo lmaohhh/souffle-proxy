@@ -763,6 +763,50 @@ mod tests {
         assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
     }
 
+    #[tokio::test]
+    async fn canceled_history_lock_wait_never_publishes_attempt() {
+        let original: RawMap = serde_json::from_str(r#"{"input":[{"role":"assistant","content":"a"},{"role":"assistant","content":"b"}]}"#).unwrap();
+        let original = Arc::new(original);
+        let before = serde_json::to_vec(&*original).unwrap();
+        let history = Arc::new(Mutex::new(history::History::new()));
+        let (unlock, wait_unlock) = std::sync::mpsc::channel();
+        let (locked, wait_locked) = tokio::sync::oneshot::channel();
+        let locked_history = history.clone();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _lock = locked_history.lock().unwrap();
+            locked.send(()).unwrap();
+            wait_unlock.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        });
+        wait_locked.await.unwrap();
+        let cpu = Arc::new(Semaphore::new(1));
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let input = original.clone();
+        let worker_history = history.clone();
+        let work = tokio::spawn(in_worker(cpu.clone(), move |cancelled| {
+            let mut body = clone_original(&input);
+            ready.send(()).unwrap();
+            let result = worker_history.lock().unwrap()
+                .transform_guarded(&mut body, "runtime-cancel-lock", 1, cancelled);
+            finished.send((result, body)).unwrap();
+            Ok(())
+        }));
+        started.await.unwrap();
+        work.abort();
+        assert!(work.await.unwrap_err().is_cancelled());
+        assert_eq!(cpu.available_permits(), 0, "cancel cannot free a blocked real worker");
+        unlock.send(()).unwrap();
+        holder.await.unwrap();
+        let (result, body) = tokio::time::timeout(std::time::Duration::from_secs(5), result).await.unwrap().unwrap();
+        assert_eq!(result.unwrap_err(), "history transform canceled");
+        assert_eq!(serde_json::to_vec(&body).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*original).unwrap(), before);
+        // The uncanceled next attempt must still perform and publish its fold.
+        let mut fresh = (*original).clone();
+        assert!(history.lock().unwrap().transform(&mut fresh, "runtime-cancel-lock", 2).unwrap());
+        assert_ne!(serde_json::to_vec(&fresh).unwrap(), before);
+    }
+
     #[test]
     fn identical_discovery_is_computed_once_including_inactive_context() {
         for original in [original(), serde_json::from_str(r#"{"model":"authored","input":[]}"#).unwrap()] {
