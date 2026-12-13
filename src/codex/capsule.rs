@@ -645,6 +645,7 @@ fn serialized_hash(v: &impl Serialize, limit: usize) -> Result<String, String> {
 }
 
 /// Hash the serializer's exact byte stream without retaining the full JSON.
+#[cfg(test)]
 struct BoundedDigest {
     digest: ring::digest::Context,
     written: usize,
@@ -652,6 +653,7 @@ struct BoundedDigest {
     buffer: [u8; 4096],
     buffered: usize,
 }
+#[cfg(test)]
 impl BoundedDigest {
     fn new(limit: usize) -> Self {
         Self {
@@ -676,6 +678,7 @@ impl BoundedDigest {
         out
     }
 }
+#[cfg(test)]
 impl Write for BoundedDigest {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let next = self.written.checked_add(bytes.len())
@@ -931,7 +934,9 @@ mod tests {
             Value::String("escape\n😃\\".repeat(16384)),
         ];
         for value in values {
-            assert_eq!(json_hash(&value), bounded_json_hash_reference(&value));
+            let reference = bounded_json_hash_reference(&value);
+            assert_eq!(json_hash(&value), reference);
+            assert_eq!(serialized_hash(&value, CHECKPOINT_DECODED), reference);
         }
     }
 
@@ -941,6 +946,7 @@ mod tests {
             let value = Value::String("x".repeat(length));
             let actual = json_hash(&value);
             assert_eq!(actual, bounded_json_hash_reference(&value));
+            assert_eq!(serialized_hash(&value, CHECKPOINT_DECODED), actual);
             assert_eq!(actual.is_ok(), length + 2 <= CHECKPOINT_DECODED);
         }
         let escaped = Value::String("\u{0000}".repeat(CHECKPOINT_DECODED / 6 + 1));

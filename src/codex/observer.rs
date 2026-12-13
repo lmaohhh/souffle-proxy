@@ -259,8 +259,13 @@ impl Monitor {
         self.poll_at(super::now_ms())
     }
     fn poll_at(&mut self, now: u64) -> Result<Vec<Incident>> {
+        self.poll_at_with_identity(now, db_identity)
+    }
+    fn poll_at_with_identity(
+        &mut self, now: u64, mut identity_at: impl FnMut(&Path) -> Result<DbIdentity>,
+    ) -> Result<Vec<Incident>> {
         let path = self.home.join("logs_2.sqlite");
-        let identity = db_identity(&path)?;
+        let identity = identity_at(&path)?;
         let db = ReadDb::open(&path)?;
         db.require(
             "logs",
@@ -359,7 +364,7 @@ impl Monitor {
             processed += 1;
             last_processed = id;
         }
-        if db_identity(&path)? != identity {
+        if identity_at(&path)? != identity {
             return Err(ObserverError("source_database_changed"));
         }
         self.identity = Some(identity);

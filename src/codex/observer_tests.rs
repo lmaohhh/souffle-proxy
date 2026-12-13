@@ -283,6 +283,37 @@ fn cached_queries_preserve_read_only_policy_and_transaction_budgets() {
 }
 
 #[test]
+fn poll_identity_change_preserves_staged_seen_and_cursor() {
+    let f = Fixture::new();
+    let mut m = Monitor::new(&f.home).unwrap();
+    m.poll_at(0).unwrap();
+    m.seen.insert("expired:turn".into(), Seen {
+        count: 9, alerted: true, last_alert: 0, last_seen: 0,
+    });
+    let cursor = m.cursor;
+    let identity = m.identity.clone();
+    f.log("source", Some("turn"), "ERROR", "codex_core::session", TRIGGER);
+    for fail_read in [false, true] {
+        let mut reads = 0;
+        let error = m.poll_at_with_identity(WEEK_MS + 1, |path| {
+            reads += 1;
+            let actual = db_identity(path)?;
+            if reads == 1 { return Ok(actual); }
+            if fail_read { Err(ObserverError("source_identity_unavailable")) }
+            else { Ok(DbIdentity(actual.0, actual.1 ^ 1, actual.2)) }
+        }).unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(error.0, if fail_read {"source_identity_unavailable"} else {"source_database_changed"});
+        assert_eq!(m.cursor, cursor);
+        assert_eq!(m.identity, identity);
+        assert_eq!(m.seen.len(), 1);
+        assert_eq!(m.seen["expired:turn"].count, 9);
+    }
+    assert_eq!(m.poll_at(WEEK_MS + 1).unwrap()[0].occurrences, 1);
+    assert!(!m.seen.contains_key("expired:turn"));
+}
+
+#[test]
 fn source_eligibility_tracks_latest_goals_active_descendants_and_policy() {
     let f = Fixture::new();
     let (state, history, goals) = f.sources();
