@@ -82,7 +82,7 @@ pub(crate) fn matches_body(headers: &HeaderMap, bytes: &[u8]) -> bool {
     if super::is_event_stream(headers) {
         // Ordinary Create already owns the complete bounded error body here.
         use crate::codex::preflight::{Decision, Inspector};
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(true);
         return inspector.feed(bytes, crate::ERROR_BODY_CAP).is_none()
             && inspector.finish() == Decision::LoopOnly;
     }

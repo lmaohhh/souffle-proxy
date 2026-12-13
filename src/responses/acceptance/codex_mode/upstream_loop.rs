@@ -131,3 +131,31 @@ async fn native_error_only_sse_h2_h3() {
 async fn codex_error_only_sse_h2_h3() {
     stream_recovery(true).await;
 }
+
+#[tokio::test]
+async fn codex_channel_domain_never_requests_session_rotation() {
+    // The domain can contain words also used by the session-error fallback.
+    let message = DIAGNOSTIC.replace("zoowyoo.xyz", "session-expired.example");
+    for http3 in [false, true] {
+        for (media, wire) in [
+            (
+                "application/json",
+                format!(r#"{{"error":{{"message":"{message}"}}}}"#),
+            ),
+            (SSE, loop_frame().replace(DIAGNOSTIC, &message)),
+        ] {
+            let (state, captured, _peer) =
+                fixture(http3, true, vec![bad_request(media, &wire)], 8).await;
+            let response = crate::codex::runtime::fast_test_retries(
+                build_router(state.clone()).oneshot(request("/v1/responses", INPUT)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let records = captured.lock().unwrap();
+            assert_eq!(records.len(), 3, "{media} h3={http3}");
+            assert!(records.iter().all(|r| r.body == records[0].body));
+            assert_eq!(state.slots[0].key_index.load(Ordering::Relaxed), 3);
+        }
+    }
+}

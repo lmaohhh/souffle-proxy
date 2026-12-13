@@ -17,12 +17,16 @@ pub(crate) struct Inspector {
     pending: Vec<u8>,
     scan: usize,
     decision: Option<Decision>,
+    inspect_loop: bool,
     ordinary_error: Option<Decision>,
     ordinary_closed: bool,
     #[cfg(test)]
     scanned_bytes: usize,
 }
 impl Inspector {
+    pub(crate) fn new(inspect_loop: bool) -> Self {
+        Self { inspect_loop, ..Self::default() }
+    }
     pub(crate) fn feed(&mut self, bytes: &[u8], cap: usize) -> Option<Decision> {
         if self.decision.is_some() { return self.decision; }
         self.pending.extend_from_slice(bytes);
@@ -47,7 +51,7 @@ impl Inspector {
                 self.scan += 1;
             };
             let Some(end) = end else { break; };
-            let decision = frame_decision(&self.pending[consumed..end], &mut self.ordinary_closed);
+            let decision = frame_decision(&self.pending[consumed..end], &mut self.ordinary_closed, self.inspect_loop);
             consumed = end;
             self.scan = end;
             match decision {
@@ -112,7 +116,7 @@ fn ordinary_error(event: &Value, direct_error: bool) -> Option<&serde_json::Map<
     Some(descriptor)
 }
 
-fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
+fn frame_decision(frame: &[u8], ordinary_closed: &mut bool, inspect_loop: bool) -> Option<Decision> {
     let Ok(text) = std::str::from_utf8(frame) else { return Some(Decision::Continue); };
     let mut data = String::new();
     let mut direct_error = false;
@@ -130,6 +134,14 @@ fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
     }
     if data.is_empty() { return None; }
     let Ok(event) = serde_json::from_str::<Value>(&data) else { return Some(Decision::Continue); };
+    let error_event = named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message");
+    // In a 400, words in a channel hostname are not a session diagnostic.
+    // Establish the exact error shape before the broader reactive fallback;
+    // the Inspector still requires a clean EOF for this decision.
+    if inspect_loop && error_event && ordinary_error(&event, direct_error)
+        .and_then(|error| error.get("message")).and_then(Value::as_str)
+        .is_some_and(crate::responses::upstream_loop::diagnostic)
+    { return Some(Decision::LoopOnly); }
     let kind = if direct_error {
         limit_kind(&serde_json::json!({"error": event.get("error").unwrap_or(&event)}))
     } else { limit_kind(&event) };
@@ -137,12 +149,8 @@ fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
     // Existing reactive source grammar is unchanged. The new ordinary-error
     // permission additionally requires a recognized SSE event name (or the
     // default message event), not an unknown named carrier with error-like data.
-    if named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message") {
-        if let Some(error) = ordinary_error(&event, direct_error) {
-            let loop_error = error.get("message").and_then(Value::as_str)
-                .is_some_and(crate::responses::upstream_loop::diagnostic);
-            return Some(if loop_error { Decision::LoopOnly } else { Decision::ErrorOnly });
-        }
+    if error_event && ordinary_error(&event, direct_error).is_some() {
+        return Some(Decision::ErrorOnly);
     }
     let typ = event.get("type").and_then(Value::as_str).unwrap_or("");
     let empty_text = |v: &Value| v.get("type").and_then(Value::as_str) == Some("output_text")
@@ -166,9 +174,9 @@ fn frame_decision(frame: &[u8],ordinary_closed:&mut bool) -> Option<Decision> {
     (!safe).then_some(Decision::Continue)
 }
 
-pub(crate) async fn peek_stream(upstream: &mut BodyStream, max_body: usize, timeout: Duration) -> Decision {
+pub(crate) async fn peek_stream(upstream: &mut BodyStream, max_body: usize, timeout: Duration, inspect_loop: bool) -> Decision {
     let cap = PREFIX_CAP.min(max_body);
-    let mut inspector = Inspector::default();
+    let mut inspector = Inspector::new(inspect_loop);
     let mut buffered: Vec<Bytes> = Vec::new();
     let mut size = 0usize;
     let outcome = loop {
@@ -310,7 +318,7 @@ mod tests {
                 assert_eq!(inspector.finish(), Decision::ErrorOnly);
                 let chunks = vec![Bytes::copy_from_slice(&frame.as_bytes()[..split]), Bytes::copy_from_slice(&frame.as_bytes()[split..])];
                 let mut body = BodyStream::from_test_chunks(chunks);
-                assert_eq!(peek_stream(&mut body, 1024, Duration::from_secs(1)).await, Decision::ErrorOnly);
+                assert_eq!(peek_stream(&mut body, 1024, Duration::from_secs(1), false).await, Decision::ErrorOnly);
                 let mut wire = Vec::new();
                 while let Some(chunk) = body.next().await { wire.extend_from_slice(&chunk.unwrap()); }
                 assert_eq!(wire, frame.as_bytes());
@@ -413,7 +421,7 @@ mod tests {
     async fn final_forwarding_keeps_prefix_overflow_and_remainder_identical() {
         let chunks=vec![Bytes::from_static(b"data: {}\n\n"),Bytes::from(vec![b'x';32]),Bytes::from_static(b"remainder")];
         let mut body=BodyStream::from_test_chunks(chunks.clone());
-        let _=peek_stream(&mut body,8,Duration::from_secs(1)).await;
+        let _=peek_stream(&mut body,8,Duration::from_secs(1), false).await;
         let mut got=Vec::new();
         while let Some(chunk)=body.next().await { got.extend_from_slice(&chunk.unwrap()); }
         assert_eq!(got,chunks.concat());
@@ -452,7 +460,7 @@ mod tests {
         let tail = Bytes::from_static(b"untouched-tail");
         let mut body = BodyStream::from_test_chunks(vec![tail.clone()]);
         body.prepend_buffered(prefix.clone(), Some(UpstreamError::Connect(std::io::Error::other("authored preflight error"))));
-        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_secs(1)).await, Decision::Continue);
+        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_secs(1), false).await, Decision::Continue);
         for expected in prefix { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
         assert!(matches!(body.next().await, Some(Err(UpstreamError::Connect(message))) if message.to_string() == "authored preflight error"));
         assert_eq!(body.next().await.unwrap().unwrap(), tail);
@@ -495,7 +503,7 @@ mod tests {
         for cap in [0, 1, ordinary.len() - 1, ordinary.len(), ordinary.len() + 1] {
             let chunks = vec![Bytes::new(), ordinary.clone(), Bytes::new()];
             let mut body = BodyStream::from_test_chunks(chunks.clone());
-            let result = peek_stream(&mut body, cap, Duration::from_secs(1)).await;
+            let result = peek_stream(&mut body, cap, Duration::from_secs(1), false).await;
             assert_eq!(result, if cap <= ordinary.len() { Decision::PrefixLimit } else { Decision::ErrorOnly });
             for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
             assert!(body.next().await.is_none());
@@ -503,7 +511,7 @@ mod tests {
         let over = Bytes::from(vec![b'x'; PREFIX_CAP + 64]);
         let chunks = vec![over, Bytes::from_static(b"unread-tail")];
         let mut body = BodyStream::from_test_chunks(chunks.clone());
-        assert_eq!(peek_stream(&mut body, usize::MAX, Duration::from_secs(1)).await, Decision::PrefixLimit);
+        assert_eq!(peek_stream(&mut body, usize::MAX, Duration::from_secs(1), false).await, Decision::PrefixLimit);
         for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
     }
 
@@ -539,7 +547,7 @@ mod tests {
     async fn timeout_never_proves_error_only_or_loses_received_chunks() {
         let chunks = vec![Bytes::from_static(b"event: error\ndata: {\"code\":\"upstream_error\"}\n\n")];
         let (mut body, finish, driver) = pending_h2_body(chunks.clone()).await;
-        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_millis(10)).await, Decision::TimedOut);
+        assert_eq!(peek_stream(&mut body, PREFIX_CAP, Duration::from_millis(10), false).await, Decision::TimedOut);
         finish.send(()).unwrap();
         for expected in chunks { assert_eq!(body.next().await.unwrap().unwrap(), expected); }
         assert!(body.next().await.is_none());

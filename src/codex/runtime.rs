@@ -424,8 +424,7 @@ pub(crate) async fn dispatch(
                 let content_length = crate::response_content_length_hint(&response.headers);
                 let mut kind = None;
                 let mut permanent = false;
-                let loop_eligible = loop_retries < upstream_loop::MAX_RETRIES
-                    && upstream_loop::eligible(response.status, &response.headers);
+                let loop_eligible = upstream_loop::eligible(response.status, &response.headers);
                 let mut loop_error = false;
                 let mut timed_out = false;
                 let mut replay_closed = false;
@@ -442,12 +441,13 @@ pub(crate) async fn dispatch(
                         &mut response.body,
                         preset.config.max_body_bytes,
                         preset.config.read_timeout,
+                        loop_eligible,
                     )
                     .await
                     {
                         preflight::Decision::Retry(limit) => kind = Some(limit),
                         // Even a matching error frame needs a clean, error-only EOF.
-                        preflight::Decision::LoopOnly => loop_error = loop_eligible,
+                        preflight::Decision::LoopOnly => loop_error = true,
                         preflight::Decision::ErrorOnly => {},
                         preflight::Decision::TimedOut => {
                             timed_out = true;
@@ -473,7 +473,11 @@ pub(crate) async fn dispatch(
                         loop_error = loop_eligible && (inspected.plain_loop
                             || inspected.value.as_ref().is_some_and(upstream_loop::envelope));
                         if let Some(value) = inspected.value {
-                            kind = controller::limit_kind(&value);
+                            // A channel hostname may itself contain e.g. "session-expired".
+                            // Exhaustion must not fall through to reactive rotation either.
+                            if !loop_error {
+                                kind = controller::limit_kind(&value);
+                            }
                             permanent = controller::permanent(&value);
                         }
                     }
@@ -492,10 +496,11 @@ pub(crate) async fn dispatch(
                     can_retry
                         && kind.is_none()
                         && !permanent
-                        && (loop_error || crate::is_retryable_native_upstream_status(response.status.as_u16()))
+                        && ((loop_error && loop_retries < upstream_loop::MAX_RETRIES)
+                            || crate::is_retryable_native_upstream_status(response.status.as_u16()))
                 };
                 if should_retry {
-                    if loop_error && !rotate {
+                    if loop_error {
                         loop_retries += 1;
                     }
                     drop(response); // Release/reset the old body before local backoff.
