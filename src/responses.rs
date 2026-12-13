@@ -3,6 +3,8 @@
 use super::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+pub(crate) mod upstream_loop;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ApiMode {
     #[default]
@@ -1095,6 +1097,44 @@ fn response_headers(headers: &HeaderMap, state: &AppState) -> HeaderMap {
     result
 }
 
+pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+pub(crate) async fn read_error_body(upstream: BodyStream) -> Option<Bytes> {
+    match tokio::time::timeout(
+        ERROR_BODY_TIMEOUT,
+        upstream.read_full_limited_checked(ERROR_BODY_CAP),
+    )
+    .await
+    {
+        Ok(Ok((body, false))) => Some(body),
+        _ => None,
+    }
+}
+
+pub(crate) fn forward_error(
+    state: &AppState,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Option<Bytes>,
+) -> Response {
+    state.stats.error_count.fetch_add(1, Ordering::Relaxed);
+    let Some(body) = body else {
+        return make_error_response(
+            StatusCode::BAD_GATEWAY,
+            "Could not read bounded Responses upstream error body",
+        );
+    };
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers(headers, state);
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward(
     status: StatusCode,
@@ -1115,25 +1155,7 @@ pub(crate) async fn forward(
     if !status.is_success() {
         let _permit = permit;
         let _active_guard = active_guard;
-        state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-        let body = match tokio::time::timeout(
-            ERROR_BODY_TIMEOUT,
-            upstream.read_full_limited_checked(ERROR_BODY_CAP),
-        )
-        .await
-        {
-            Ok(Ok((body, false))) => body,
-            _ => {
-                return make_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Could not read bounded Responses upstream error body",
-                )
-            }
-        };
-        let mut response = Response::new(Body::from(body));
-        *response.status_mut() = status;
-        *response.headers_mut() = response_headers(&headers, &state);
-        return response;
+        return forward_error(&state, status, &headers, read_error_body(upstream).await);
     }
     log(
         &format!("Upstream response headers in {header_latency:.2}s."),

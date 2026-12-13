@@ -20,7 +20,7 @@ impl Allowance {
     pub(crate) fn refund_known_unsent(&mut self) { self.used=self.used.saturating_sub(1); }
 }
 
-fn error_object(value: &Value) -> Option<&Value> {
+pub(crate) fn error_object(value: &Value) -> Option<&Value> {
     // JS source truthiness: null/false/zero/empty string fall through; objects do not.
     fn truthy(v: &Value) -> bool {
         match v { Value::Null => false, Value::Bool(b) => *b, Value::Number(n) => n.as_f64() != Some(0.0), Value::String(s) => !s.is_empty(), _ => true }

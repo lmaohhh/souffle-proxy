@@ -1,0 +1,80 @@
+//! Scripted loopback peers shared by ordinary and enabled Responses Create.
+use super::*;
+
+const DIAGNOSTIC: &str =
+    "loop detected: request looped back from upstream ext-channel#26(zoowyoo.xyz)";
+const INPUT: &str = r#"{"input":[{"role":"user","content":"authored loop test"}],"session_id":"loop-source","prompt_cache_key":"loop-source"}"#;
+
+fn bad_request(media: &'static str, wire: &str) -> Reply {
+    Reply {
+        status: 400,
+        headers: vec![
+            ("content-type", media),
+            ("x-request-id", "loop-final"),
+            ("retry-after", "9999"),
+        ],
+        chunks: wire
+            .as_bytes()
+            .chunks(7)
+            .map(Bytes::copy_from_slice)
+            .collect(),
+    }
+}
+
+async fn fixture(
+    http3: bool,
+    codex: bool,
+    replies: Vec<Reply>,
+    n: usize,
+) -> (Arc<AppState>, Arc<Mutex<Vec<Captured>>>, Option<H3Fixture>) {
+    let (mut state, captured, peer) = sequence_fixture(http3, replies, n).await;
+    let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+    Arc::get_mut(&mut slot.config).unwrap().codex.enabled = codex;
+    (state, captured, peer)
+}
+
+async fn recover(codex: bool) {
+    for http3 in [false, true] {
+        let replies = vec![
+            bad_request("application/json", &format!(r#"{{"error":{{"message":"{DIAGNOSTIC}"}}}}"#)),
+            bad_request("text/plain", "HTTP 400: loop detected: request looped back from upstream ext-channel#7(node-2.example.org)\r\n"),
+            ok_reply(),
+        ];
+        let (state, captured, _peer) = fixture(http3, codex, replies, 3).await;
+        let response = build_router(state.clone())
+            .oneshot(request("/v1/responses?case=loop", INPUT))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "codex={codex} h3={http3} submissions={}",
+            captured.lock().unwrap().len()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            r#"{"status":"completed","output":[]}"#
+        );
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 3);
+        for record in records.iter() {
+            assert_eq!(record.path, "/custom/v1/responses?case=loop");
+            assert_eq!(record.body, records[0].body);
+            let body: Value = serde_json::from_slice(&record.body).unwrap();
+            assert_eq!(body["session_id"], "loop-source");
+            assert_eq!(body["prompt_cache_key"], "loop-source");
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_recovers_h2_h3() {
+    recover(false).await;
+}
+
+#[tokio::test]
+async fn codex_recovers_h2_h3() {
+    recover(true).await;
+}

@@ -3,6 +3,8 @@ use super::nayumi::{native_fixture, ok_reply};
 use super::*;
 use crate::codex::RawMap;
 
+mod upstream_loop;
+
 fn configure_codex(state: &mut Arc<AppState>, rotate_after: u64) {
     let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
     let config = Arc::get_mut(&mut slot.config).unwrap();

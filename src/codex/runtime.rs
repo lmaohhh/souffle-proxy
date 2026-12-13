@@ -6,7 +6,7 @@ use super::{
     preflight, RawMap,
 };
 use crate::{
-    responses,
+    responses::{self, upstream_loop},
     upstream::{self, UpstreamError},
     ActiveRequestGuard, AppState, FirstTokenTiming, PresetRuntime, UpstreamPayload,
 };
@@ -242,6 +242,7 @@ pub(crate) async fn dispatch(
     let mut discovery = DiscoveryMemo::default();
     let mut allowance = Allowance::new(preset.config.max_retry);
     let mut rotations = 0usize;
+    let mut loop_retries = 0;
     let mut force: Option<Context> = None;
     // Retain real preparations, including ordinary status/transport failures.
     // Discovery's None represents an observed inactive epoch; active observations
@@ -423,6 +424,9 @@ pub(crate) async fn dispatch(
                 let content_length = crate::response_content_length_hint(&response.headers);
                 let mut kind = None;
                 let mut permanent = false;
+                let loop_eligible = loop_retries < upstream_loop::MAX_RETRIES
+                    && upstream_loop::eligible(response.status, &response.headers);
+                let mut loop_error = false;
                 let mut timed_out = false;
                 let mut replay_closed = false;
                 let identity = response
@@ -432,15 +436,7 @@ pub(crate) async fn dispatch(
                 // The response media type, not the requested stream flag or
                 // status, determines the diagnostic grammar. Error SSE may be
                 // HTTP400; a stream request may receive an HTTP200 JSON error.
-                let event_stream = response
-                    .headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| {
-                        v.split(';')
-                            .next()
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-                    });
+                let event_stream = responses::is_event_stream(&response.headers);
                 if identity && event_stream {
                     match preflight::peek_stream(
                         &mut response.body,
@@ -474,6 +470,8 @@ pub(crate) async fn dispatch(
                     )
                     .await;
                     if inspected.complete {
+                        loop_error = loop_eligible && (inspected.plain_loop
+                            || inspected.value.as_ref().is_some_and(upstream_loop::envelope));
                         if let Some(value) = inspected.value {
                             kind = controller::limit_kind(&value);
                             permanent = controller::permanent(&value);
@@ -494,9 +492,12 @@ pub(crate) async fn dispatch(
                     can_retry
                         && kind.is_none()
                         && !permanent
-                        && crate::is_retryable_native_upstream_status(response.status.as_u16())
+                        && (loop_error || crate::is_retryable_native_upstream_status(response.status.as_u16()))
                 };
                 if should_retry {
+                    if loop_error && !rotate {
+                        loop_retries += 1;
+                    }
                     drop(response); // Release/reset the old body before local backoff.
                     crate::log(&format!("Codex retry after physical submission {}/{}; local backoff (Retry-After ignored)",allowance.used(),preset.config.max_retry),Some(&req_id));
                     wait_retry(allowance.used().saturating_sub(1)).await;

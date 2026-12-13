@@ -764,8 +764,8 @@ fn log_verbose() -> bool {
     })
 }
 
-/// Explicit native HTTP failures that may be retried before any downstream body
-/// is forwarded. Invalid native requests (400) stay terminal in every build.
+/// Status-only native retries. HTTP 400 needs separate, body-specific proof;
+/// it is never retryable on status alone in native mode.
 fn is_retryable_native_upstream_status(status: u16) -> bool {
     status == 429
         || (500..=504).contains(&status)
@@ -3563,6 +3563,7 @@ async fn dispatch_upstream(
 
     let send_timeout = preset.config.read_timeout;
     let mut attempt = 0;
+    let mut loop_retries = 0;
     // Bound on "free" (no-attempt-cost) immediate retries. A REFUSED_STREAM or a
     // GOAWAY NO_ERROR is a cheap expected reconnect rather than a real attempt
     // failure, so these branches deliberately do not consume the attempt budget.
@@ -3737,6 +3738,27 @@ async fn dispatch_upstream(
                 Ok(Ok(mut response)) => {
                     let status = response.status.as_u16();
                     let content_length_hint = response_content_length_hint(&response.headers);
+                    if options.operation == responses::Operation::Create
+                        && attempt < max_retry - 1
+                        && loop_retries < responses::upstream_loop::MAX_RETRIES
+                        && responses::upstream_loop::eligible(response.status, &response.headers)
+                    {
+                        let body = responses::read_error_body(
+                            response.body.with_content_length_hint(content_length_hint),
+                        ).await;
+                        if !body.as_deref().is_some_and(|bytes| {
+                            responses::upstream_loop::matches_body(&response.headers, bytes)
+                        }) {
+                            return responses::forward_error(&state, response.status, &response.headers, body);
+                        }
+                        loop_retries += 1;
+                        let delay = retry_delay(attempt);
+                        log(&format!("Native Responses HTTP 400 upstream loop; retry {}/{} in {:.1}s",
+                            attempt + 2, max_retry, delay.as_secs_f64()), Some(&req_id));
+                        retry_wait::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
                     if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
                         let err_preview = match tokio::time::timeout(
                             ERROR_BODY_TIMEOUT,

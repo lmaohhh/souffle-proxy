@@ -180,6 +180,7 @@ pub(crate) async fn peek_stream(upstream: &mut BodyStream, max_body: usize, time
 
 pub(crate) struct BufferedInspection {
     pub(crate) value: Option<Value>,
+    pub(crate) plain_loop: bool,
     pub(crate) complete: bool,
     pub(crate) timed_out: bool,
 }
@@ -216,18 +217,17 @@ pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout
             }
             Ok(Some(Err(error))) => {
                 upstream.prepend_buffered(chunks,Some(error));
-                return BufferedInspection { value: None, complete:false, timed_out:false };
+                return BufferedInspection { value: None, plain_loop: false, complete:false, timed_out:false };
             }
             Ok(None) => { complete=true; break; }
             Err(_) => { timed_out=true; break; }
         }
     }
-    let value = complete.then(|| {
-        let inspection = aggregate.as_deref().unwrap_or_else(|| first.map_or(&[][..], |index| chunks[index].as_ref()));
-        serde_json::from_slice(inspection).ok()
-    }).flatten();
+    let inspection = aggregate.as_deref().unwrap_or_else(|| first.map_or(&[][..], |index| chunks[index].as_ref()));
+    let value = complete.then(|| serde_json::from_slice(inspection).ok()).flatten();
+    let plain_loop = complete && value.is_none() && crate::responses::upstream_loop::plain(inspection);
     upstream.prepend_buffered(chunks,None);
-    BufferedInspection { value,complete,timed_out }
+    BufferedInspection { value, plain_loop, complete, timed_out }
 }
 
 #[cfg(test)]

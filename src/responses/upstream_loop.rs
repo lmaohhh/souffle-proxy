@@ -1,0 +1,86 @@
+//! Narrow exception to terminal HTTP 400 for Responses Create only.
+use http::{header, HeaderMap, StatusCode};
+use serde_json::Value;
+
+pub(crate) const MAX_RETRIES: usize = 2;
+
+pub(crate) fn eligible(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .all(|v| v == "identity")
+}
+
+// Match the whole diagnostic, not a substring of arbitrary error or model text.
+fn diagnostic(text: &str) -> bool {
+    if text.len() > 384 {
+        return false;
+    }
+    let text = text.trim_ascii();
+    let text = text.strip_prefix("HTTP 400: ").unwrap_or(text);
+    let Some((channel, host)) = text
+        .strip_prefix("loop detected: request looped back from upstream ext-channel#")
+        .and_then(|tail| tail.strip_suffix(')'))
+        .and_then(|tail| tail.split_once('('))
+    else {
+        return false;
+    };
+    (1..=10).contains(&channel.len())
+        && channel.bytes().all(|b| b.is_ascii_digit())
+        && host.len() <= 253
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn has_output(value: &Value) -> bool {
+    value
+        .get("output")
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        || [
+            "delta",
+            "output_text",
+            "content",
+            "choices",
+            "item",
+            "tool_calls",
+        ]
+        .iter()
+        .any(|field| value.get(field).is_some())
+}
+
+pub(crate) fn envelope(value: &Value) -> bool {
+    if has_output(value)
+        || value.get("response").is_some_and(has_output)
+        || value
+            .get("type")
+            .is_some_and(|t| !matches!(t.as_str(), Some("error" | "response.failed")))
+    {
+        return false;
+    }
+    crate::codex::controller::error_object(value)
+        .filter(|error| !has_output(error))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(diagnostic)
+}
+
+pub(crate) fn plain(bytes: &[u8]) -> bool {
+    bytes.len() <= 384 && std::str::from_utf8(bytes).is_ok_and(diagnostic)
+}
+
+pub(crate) fn matches_body(headers: &HeaderMap, bytes: &[u8]) -> bool {
+    if super::is_event_stream(headers) {
+        return false;
+    }
+    plain(bytes) || serde_json::from_slice(bytes).is_ok_and(|value| envelope(&value))
+}
