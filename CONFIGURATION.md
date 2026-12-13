@@ -344,12 +344,23 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 | Unattended use | Always pass `--headless --preset NAME`; `default` does not excuse a missing headless preset. |
 | Two chat presets | Pass two names; local `deepseek-sol` selects slot 2, other IDs slot 1. |
 | Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
-| Chat HTTP 400 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry 400; genuinely bad requests will not improve by repetition. |
-| Native HTTP 400 | Ordinary/classic path remains terminal, including with `retry-400`. New Codex mode may react only to selected structured session/request-limit errors before commitment, inside shared N. Native status/body/relevant headers are retained on final forwarding. |
+| Chat HTTP 400 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry Chat 400s. |
+| Responses Create HTTP 400 | With or without `souffle-codex`, an exact upstream-loop diagnostic can retry at most twice **inside** `SOUFFLE_MAX_RETRY`, with normal backoff. The Chat flag has no effect. See below. |
+| Other native HTTP 400 | Terminal, including `This conversation has reached 100 model turns.` Existing Codex Create recovery for selected structured session/request-limit errors is separate. Compact, input tokens and Messages do not use the loop exception. |
 | Responses SSE `response.failed` before output | Ordinary/classic native path can retry while holding its bounded 32 KiB prefix; body/model/classic reservation stay stable and configured keys advance. Codex-mode recovery instead uses its shared physical-send allowance and source-compatible per-attempt alias preparation; see the [mode configuration](#souffle-codex) above. |
 | Ambiguous native transport failure/timeout | Ordinary/classic native paths do not replay. Enabled Codex Create may retry charged precommit HTTP failures inside N, with duplicate-work risk; uncertain recovery RPCs never resend. |
 | Downstream native head/output already committed | No automatic replay, including a committed head with zero body. The client decides whether another generation is appropriate. |
 | Chat stream fails after output | The transfer breaks rather than silently succeeding; the client owns recovery. Selected pre-output resets have a separate capped eight-reconnect budget. |
+
+The loop exception requires an actual HTTP 400. The entire plain diagnostic or
+error message must match `loop detected: request looped back from upstream ext-channel#26(zoowyoo.xyz)`
+(the decimal channel and domain may vary; an `HTTP 400: ` prefix is optional).
+Recognized JSON locations are `error.message`, `response.error.message` and the
+`message` of a `type: "error"` object. An SSE error must be in a complete,
+error-only stream through EOF. A mention in generated text does not count.
+The proxy retries the same logical request before commitment, without asking for
+a session rotation or a fresh chat. On exhaustion it forwards the last upstream
+status, bounded body and relevant headers, including `Retry-After` if supplied.
 
 ## Build and verification scope
 

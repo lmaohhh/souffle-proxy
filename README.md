@@ -125,7 +125,8 @@ With mixed API modes, chat selects a chat-capable slot. A native endpoint with o
 ## Behavior worth knowing
 
 - **Presets win, within protocol rules.** Chat/Messages `inject` overwrites whole top-level values, not individual nested fields. It cannot replace `messages`, `stream`, or the forced `model`. Responses has its own protected fields and reasoning/include merge rules. Session filtering, when enabled, runs after injection and can remove configured fields.
-- **Retries are bounded, not magic.** The default is 15 total attempts with exponential backoff and jitter for HTTP 429, 500–504, 522, 524, and 529. Chat also has a capped budget of eight immediate reconnects for selected transport resets. Ordinary/classic native 400s remain terminal even in a `retry-400` build; new Codex mode has a narrow structured precommit session-error path.
+- **Retries are bounded, not magic.** The default is 15 total attempts with exponential backoff and jitter for HTTP 429, 500–504, 522, 524, and 529. Chat also has a capped budget of eight immediate reconnects for selected transport resets.
+- **Responses Create has one upstream-loop exception.** In both ordinary and `souffle-codex` mode, an HTTP 400 with the exact `loop detected: request looped back from upstream ext-channel#26(zoowyoo.xyz)` diagnostic (channel and domain vary) can retry twice before output or commitment. These retries use the same request, backoff and total allowance; they do not start a new session. Other 400s, including the 100-model-turn limit, remain final unless the existing Codex session/request-limit policy applies. See [retry choices](CONFIGURATION.md#launch-and-retry-choices).
 - **Native replay has a firm boundary.** Ordinary/classic Responses can retry `response.failed` while holding its initial prefix; ambiguous native transport failures/timeouts are terminal on that path. Enabled Codex Create has its own charged precommit HTTP retries (which can repeat upstream work), never after downstream head/output commitment. A broken stream is not silently presented as a complete reply; see the new-mode limits below.
 - **Timeouts are not a total generation deadline.** `SOUFFLE_READ_TIMEOUT` bounds individual upstream waits/idle reads; lower it carefully for slow-thinking models. Request bodies are capped at 64 MiB by default; upstream diagnostic previews are bounded too.
 - **Headers and JSON are different knobs.** `extra_headers` controls allowed outbound metadata; `inject` controls the body. Native caller credentials are replaced by the preset's upstream bearer credential. Protected authentication/framing headers cannot be overridden through `extra_headers`.
@@ -262,8 +263,8 @@ compatibility or non-Windows protocol/platform parity is certified here.
 
 An ordinary `cargo build --release --locked` produces a usable optimized binary;
 PGO is optional, not a prerequisite for using `souffle-codex`. Add
-`--features retry-400` to opt into Chat HTTP 400 retries. That flag does not make
-ordinary/classic native 400s retryable or increase the Codex send allowance.
+`--features retry-400` to opt into Chat HTTP 400 retries. That flag does not change
+native retry policy or increase the Codex send allowance.
 
 The public source includes Rust unit and regression tests. On Windows, run:
 
