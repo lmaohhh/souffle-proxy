@@ -217,8 +217,7 @@ impl Js {
             let n = s.parse::<u32>().ok()?;
             (n != u32::MAX && n.to_string() == s).then_some(n)
         }
-        fn render(value: &Js, stable: bool, out: &mut String) {
-            match value {
+        match self {
                 Js::Null => out.push_str("null"),
                 Js::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
                 Js::Number(v) => out.push_str(&js_number(*v)),
@@ -229,7 +228,7 @@ impl Js {
                         if i > 0 {
                             out.push(',');
                         }
-                        render(value, stable, out);
+                        value.render(stable, out);
                     }
                     out.push(']');
                 }
@@ -247,13 +246,11 @@ impl Js {
                         }
                         quote(&fields[n].0, out);
                         out.push(':');
-                        render(&fields[n].1, stable, out);
+                        fields[n].1.render(stable, out);
                     }
                     out.push('}');
                 }
-            }
         }
-        render(self, stable, out);
     }
     pub(super) fn stringify(&self, stable: bool) -> String {
         let mut result = String::new();
