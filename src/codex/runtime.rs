@@ -35,8 +35,7 @@ tokio::task_local! { static FAST_RETRIES: (); }
 pub(crate) async fn fast_test_retries<F: std::future::Future>(future: F) -> F::Output {
     FAST_RETRIES.scope((), future).await
 }
-async fn wait_retry(ordinal: usize) {
-    let delay = crate::retry_delay(ordinal);
+async fn wait_retry(delay: std::time::Duration) {
     #[cfg(test)]
     if FAST_RETRIES.try_with(|_| ()).is_ok() {
         tokio::task::yield_now().await;
@@ -278,7 +277,7 @@ pub(crate) async fn dispatch(
                         },
                     );
                 }
-                wait_retry(readiness_failures - 1).await;
+                wait_retry(crate::retry_delay(readiness_failures - 1)).await;
                 continue;
             }
         };
@@ -423,6 +422,7 @@ pub(crate) async fn dispatch(
                 readiness_failures = 0;
                 let content_length = crate::response_content_length_hint(&response.headers);
                 let mut kind = None;
+                let mut preview = None;
                 let mut permanent = false;
                 let loop_eligible = upstream_loop::eligible(response.status, &response.headers);
                 let mut loop_error = false;
@@ -437,14 +437,15 @@ pub(crate) async fn dispatch(
                 // HTTP400; a stream request may receive an HTTP200 JSON error.
                 let event_stream = responses::is_event_stream(&response.headers);
                 if identity && event_stream {
-                    match preflight::peek_stream(
+                    let (decision, diagnostic) = preflight::peek_stream(
                         &mut response.body,
                         preset.config.max_body_bytes,
                         preset.config.read_timeout,
                         loop_eligible,
                     )
-                    .await
-                    {
+                    .await;
+                    preview = diagnostic;
+                    match decision {
                         preflight::Decision::Retry(limit) => kind = Some(limit),
                         // Even a matching error frame needs a clean, error-only EOF.
                         preflight::Decision::LoopOnly => loop_error = true,
@@ -470,6 +471,7 @@ pub(crate) async fn dispatch(
                     )
                     .await;
                     if inspected.complete {
+                        preview = inspected.preview;
                         loop_error = loop_eligible && (inspected.plain_loop
                             || inspected.value.as_ref().is_some_and(upstream_loop::envelope));
                         if let Some(value) = inspected.value {
@@ -503,9 +505,26 @@ pub(crate) async fn dispatch(
                     if loop_error {
                         loop_retries += 1;
                     }
+                    let status = response.status;
                     drop(response); // Release/reset the old body before local backoff.
-                    crate::log(&format!("Codex retry after physical submission {}/{}; local backoff (Retry-After ignored)",allowance.used(),preset.config.max_retry),Some(&req_id));
-                    wait_retry(allowance.used().saturating_sub(1)).await;
+                    let action = if rotate {
+                        "rotate session alias"
+                    } else if loop_error {
+                        "upstream loop"
+                    } else {
+                        "retryable status"
+                    };
+                    let delay = crate::retry_delay(allowance.used().saturating_sub(1));
+                    crate::log(
+                        &format!(
+                            "Upstream HTTP {}: {}; Codex retry after physical submission {}/{} ({action}); Auto-retry in {:.1}s (local backoff; Retry-After ignored)",
+                            status.as_u16(),
+                            preview.as_deref().unwrap_or("<unable to read error detail>"),
+                            allowance.used(), preset.config.max_retry, delay.as_secs_f64(),
+                        ),
+                        Some(&req_id),
+                    );
+                    wait_retry(delay).await;
                     continue;
                 }
                 return responses::forward(
@@ -560,7 +579,7 @@ pub(crate) async fn dispatch(
                         "Codex upstream transport failed before a usable response",
                     );
                 }
-                wait_retry(allowance.used().saturating_sub(1)).await;
+                wait_retry(crate::retry_delay(allowance.used().saturating_sub(1))).await;
             }
             Err(_) => {
                 // A precommit timeout is potentially charged work, never an extra free send.
@@ -572,7 +591,7 @@ pub(crate) async fn dispatch(
                         "Codex upstream submission timed out",
                     );
                 }
-                wait_retry(allowance.used().saturating_sub(1)).await;
+                wait_retry(crate::retry_delay(allowance.used().saturating_sub(1))).await;
             }
         }
     }

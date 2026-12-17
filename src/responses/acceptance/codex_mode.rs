@@ -5,6 +5,21 @@ use crate::codex::RawMap;
 
 mod upstream_loop;
 
+// Exercise the real stdout sink in isolation: concurrent tests must not
+// contribute unrelated request lines to this assertion.
+#[test]
+fn codex_retry_log_reports_fragmented_upstream_error() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "responses::acceptance::codex_mode::codex_residual_f2_error_only_429_h2", "--nocapture"])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.lines().find(|line| line.contains("physical submission 1/2"))
+        .expect("missing Codex retry log");
+    assert!(line.contains("Upstream HTTP 429:") && line.contains("rate_limit_exceeded"), "{line}");
+    assert!(line.contains("Auto-retry in ") && line.contains("Retry-After ignored"), "{line}");
+}
+
 fn configure_codex(state: &mut Arc<AppState>, rotate_after: u64) {
     let slot = Arc::get_mut(&mut Arc::get_mut(state).unwrap().slots[0]).unwrap();
     let config = Arc::get_mut(&mut slot.config).unwrap();

@@ -1497,7 +1497,7 @@ fn key_token(c: u8) -> bool {
 }
 /// Equivalent selected obvious-secret patterns, without auth/config reads.
 /// This is heuristic redaction, NOT exhaustive secret detection or encryption.
-fn redact(text: &str) -> String {
+pub(super) fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let b = text.as_bytes();
     let mut i = 0;
