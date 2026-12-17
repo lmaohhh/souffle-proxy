@@ -855,29 +855,6 @@ fn write_log_line(body: &str) {
     let _ = out.flush();
 }
 
-/// Startup-only diagnostics go to stderr without blocking request workers or
-/// adding a file sink. Native mode reports configured chat-only flags honestly.
-fn log_startup_features(config: &Config) {
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(
-        stderr,
-        "[Souffle-Proxy] Features (preset '{}', api_mode: {}): souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
-        config.preset_name,
-        config.api_mode.as_str(),
-        if config.souffle_pout { "ON" } else { "OFF" },
-        if config.degen_repeat { "ON" } else { "OFF" },
-        config.session_filter.startup_label(),
-        config.codex.startup_label(),
-        if config.api_mode == responses::ApiMode::Responses {
-            " | chat-only guards bypassed for native Responses"
-        } else if config.api_mode == responses::ApiMode::Messages {
-            " | chat-only guards bypassed for native Messages"
-        } else {
-            ""
-        }
-    );
-}
-
 fn log(msg: &str, req_id: Option<&str>) {
     let body = match req_id {
         Some(id) => format!("[Souffle-Proxy] [req={}] {msg}", &id[..8.min(id.len())]),
@@ -970,7 +947,6 @@ struct FirstTokenTiming {
     request_started: Instant,
     first_token_us: AtomicU64,
     committed: AtomicBool,
-    logged: AtomicBool,
 }
 
 impl FirstTokenTiming {
@@ -981,7 +957,6 @@ impl FirstTokenTiming {
             request_started,
             first_token_us: AtomicU64::new(Self::UNRECORDED),
             committed: AtomicBool::new(false),
-            logged: AtomicBool::new(false),
         }
     }
 
@@ -1025,14 +1000,6 @@ impl FirstTokenTiming {
             0.0
         } else {
             elapsed_us as f64 / 1_000_000.0
-        }
-    }
-
-    fn log_once(&self) -> Option<f64> {
-        if !self.recorded() || self.logged.swap(true, Ordering::Relaxed) {
-            None
-        } else {
-            Some(self.seconds())
         }
     }
 }
@@ -1754,6 +1721,31 @@ fn format_token_info(tokens: u64, reasoning: u64, elapsed: f64, ttft: f64, label
     } else {
         format!(" {label}={} ({:.1} t/s)", tokens, tps)
     }
+}
+
+/// Terminal-line suffix carrying the upstream status, protocol version, header
+/// latency and TTFT — the fields that used to be logged as two separate lines
+/// ("Upstream response headers in ..." and "TTFT=..."). Folded into the DONE
+/// line so each streaming request logs POST + DONE only. `TTFT=-` when no
+/// generated delta was observed (error status, buffered, or non-Responses).
+fn stream_result_suffix(
+    header_latency: f64,
+    status: StatusCode,
+    version: http::Version,
+    token_timing: &FirstTokenTiming,
+) -> String {
+    let ttft = if token_timing.recorded() {
+        format!("{:.3}s", token_timing.seconds())
+    } else {
+        "-".to_string()
+    };
+    format!(
+        " {} {:?} hdr={:.2}s TTFT={}",
+        status.as_u16(),
+        version,
+        header_latency,
+        ttft
+    )
 }
 
 /// Accumulate one usage object into ProxyStats (prompt/reasoning/completion)
@@ -3847,6 +3839,7 @@ async fn dispatch_upstream(
                     }
                     return responses::forward(
                         response.status,
+                        response.version,
                         response.headers,
                         response.body.with_content_length_hint(content_length_hint),
                         state.clone(),
@@ -4658,15 +4651,23 @@ struct StreamDisconnectGuard {
     token_timing: Arc<FirstTokenTiming>,
     t_start: Instant,
     state: Arc<AppState>,
+    // Folded into the terminal DONE line (status/version/hdr/TTFT).
+    header_latency: f64,
+    upstream_status: StatusCode,
+    upstream_version: http::Version,
 }
 
 impl StreamDisconnectGuard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         req_id: String,
         metrics: Arc<StreamMetrics>,
         token_timing: Arc<FirstTokenTiming>,
         t_start: Instant,
         state: Arc<AppState>,
+        header_latency: f64,
+        upstream_status: StatusCode,
+        upstream_version: http::Version,
     ) -> Self {
         Self {
             req_id,
@@ -4675,6 +4676,9 @@ impl StreamDisconnectGuard {
             token_timing,
             t_start,
             state,
+            header_latency,
+            upstream_status,
+            upstream_version,
         }
     }
 
@@ -4735,7 +4739,13 @@ impl Drop for StreamDisconnectGuard {
             );
             log(
                 &format!(
-                    "DONE [OK] chunks={} bytes={:.1}KB elapsed={:.2}s{}",
+                    "DONE [OK]{} chunks={} bytes={:.1}KB elapsed={:.2}s{}",
+                    stream_result_suffix(
+                        self.header_latency,
+                        self.upstream_status,
+                        self.upstream_version,
+                        &self.token_timing
+                    ),
                     chunks,
                     bytes as f64 / 1024.0,
                     elapsed,
@@ -4754,7 +4764,13 @@ impl Drop for StreamDisconnectGuard {
                 .fetch_add(bytes, Ordering::Relaxed);
             log(
                 &format!(
-                    "Client disconnected mid-stream. chunks={} bytes={:.1}KB elapsed={:.2}s",
+                    "Client disconnected mid-stream.{} chunks={} bytes={:.1}KB elapsed={:.2}s",
+                    stream_result_suffix(
+                        self.header_latency,
+                        self.upstream_status,
+                        self.upstream_version,
+                        &self.token_timing
+                    ),
                     chunks,
                     bytes as f64 / 1024.0,
                     elapsed
@@ -4901,16 +4917,6 @@ fn stream_response(
 ) -> Response {
 
 
-    log(
-        &format!(
-            "Upstream response headers in {:.2}s; streaming status={} ({:?}).",
-            header_latency,
-            upstream_status.as_u16(),
-            upstream_version
-        ),
-        Some(&req_id),
-    );
-
     // Build downstream response headers
     let mut response_headers = HeaderMap::new();
     for (name, val) in upstream_headers.iter() {
@@ -4942,6 +4948,9 @@ fn stream_response(
             token_timing.clone(),
             t_start,
             state.clone(),
+            header_latency,
+            upstream_status,
+            upstream_version,
         );
         let conn_id = upstream_stream.conn_id();
         let mut upstream_stream = Some(upstream_stream);
@@ -5003,12 +5012,7 @@ fn stream_response(
                         && !token_timing.recorded()
                         && chat_sse_line_has_generated_delta(line)
                     {
-                        if let Some(ttft) = token_timing.record_at(received_at) {
-                            log(
-                                &format!("TTFT={ttft:.3}s to first generated delta"),
-                                Some(&req_id_clone),
-                            );
-                        }
+                        let _ = token_timing.record_at(received_at);
                     }
                     if repeat_hit.is_none() && pos >= repeat_skip_until {
                         if let Some(ref mut w) = repeat_watch {
@@ -5289,8 +5293,9 @@ fn stream_response(
         if let Some(reason) = truncation_reason {
             log(
                 &format!(
-                    "DONE [TRUNCATED({})] chunks={} bytes={:.1}KB elapsed={:.2}s seen_done={}",
+                    "DONE [TRUNCATED({})]{} chunks={} bytes={:.1}KB elapsed={:.2}s seen_done={}",
                     reason,
+                    stream_result_suffix(header_latency, upstream_status, upstream_version, &token_timing),
                     chunk_count,
                     total_bytes as f64 / 1024.0,
                     elapsed,
@@ -5317,7 +5322,8 @@ fn stream_response(
 
             log(
                 &format!(
-                    "DONE [OK] chunks={} bytes={:.1}KB elapsed={:.2}s{}",
+                    "DONE [OK]{} chunks={} bytes={:.1}KB elapsed={:.2}s{}",
+                    stream_result_suffix(header_latency, upstream_status, upstream_version, &token_timing),
                     chunk_count,
                     total_bytes as f64 / 1024.0,
                     elapsed,
@@ -5390,10 +5396,11 @@ async fn buffer_response(
 
     log(
         &format!(
-            "Non-stream complete ({:?}) {:.1}KB headers={:.2}s elapsed={:.2}s{}",
+            "Non-stream complete {} {:?} hdr={:.2}s {:.1}KB elapsed={:.2}s{}",
+            upstream_status.as_u16(),
             upstream_version,
-            body_bytes.len() as f64 / 1024.0,
             header_latency,
+            body_bytes.len() as f64 / 1024.0,
             elapsed,
             token_info
         ),
@@ -5962,92 +5969,111 @@ async fn main() {
     let app = build_router(state);
 
     let cfg0 = &slot_configs[0];
-    log(
-        &format!(
-            "Starting Soufflé Proxy on http://{}:{}/v1",
-            cfg0.host, cfg0.port
-        ),
-        None,
-    );
-    let log_upstreams = |label_prefix: &str, upstream_bases: &str| {
+    let upstream_label = |upstream_bases: &str| -> String {
         let bases: Vec<&str> = upstream_bases
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
         if bases.len() > 1 {
+            format!(
+                "{} (failover {}: {})",
+                bases.first().copied().unwrap_or(""),
+                bases.len(),
+                bases.join(" -> ")
+            )
+        } else {
+            bases.first().copied().unwrap_or("").to_string()
+        }
+    };
+    let transport_label = |http3: bool| -> &'static str {
+        if http3 {
+            "HTTP/3 (QUIC / RFC 9114, 15s keepalive)"
+        } else {
+            "HTTP/2 (TCP / RFC 9113)"
+        }
+    };
+    let engine_label = {
+        let any_h3 = slot_configs.iter().any(|c| c.http3_enabled);
+        let all_h3 = slot_configs.iter().all(|c| c.http3_enabled);
+        if all_h3 {
+            "axum + quinn/h3 HTTP/3 upstream"
+        } else if any_h3 {
+            "axum + hybrid HTTP/2 (hyper/h2) & HTTP/3 (quinn/h3) upstream"
+        } else {
+            "axum + hyper/h2 direct HTTP/2 upstream"
+        }
+    };
+    let keys_label = |cfg: &Config| -> String {
+        let n = cfg.auth_headers.len();
+        if n > 1 {
+            format!("{n} keys loaded, round-robin rotation enabled")
+        } else {
+            "1 key loaded".to_string()
+        }
+    };
+    let zstd_label = |cfg: &Config| -> String {
+        if cfg.zstd_enabled {
+            format!(
+                "ON (mzstd level {}, min {}B; source-size-aware hash table, 4MiB bounded retention)",
+                ZSTD_LEVEL, cfg.zstd_min_bytes
+            )
+        } else {
+            "OFF".to_string()
+        }
+    };
+    let bypass_note = |cfg: &Config| -> &'static str {
+        if cfg.api_mode == responses::ApiMode::Responses {
+            " | chat-only guards bypassed for native Responses"
+        } else if cfg.api_mode == responses::ApiMode::Messages {
+            " | chat-only guards bypassed for native Messages"
+        } else {
+            ""
+        }
+    };
+    let exposed_value = exposed_models();
+    let exposed = exposed_value
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect::<Vec<_>>();
+    if slot_configs.len() > 1 {
+        for (slot_idx, cfg) in slot_configs.iter().enumerate() {
             log(
                 &format!(
-                    "{} failover list ({}): {}",
-                    label_prefix,
-                    bases.len(),
-                    bases.join(" -> ")
+                    "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
+                    slot_idx + 1,
+                    if slot_idx == 0 { "deepseek-souffle" } else { "deepseek-sol" },
+                    cfg.preset_name,
+                    cfg.api_mode.as_str(),
+                    if cfg.models.len() > 1 {
+                        format!("{:?} (round-robin)", cfg.models)
+                    } else {
+                        cfg.models.first().cloned().unwrap_or_default()
+                    },
+                    cfg.inject.keys().collect::<Vec<_>>(),
+                    cfg.prepend_messages.len(),
+                    cfg.append_messages.len(),
+                    if cfg.souffle_pout { "ON" } else { "OFF" },
+                    if cfg.degen_repeat { "ON" } else { "OFF" },
+                    cfg.session_filter.startup_label(),
+                    cfg.codex.startup_label(),
+                    bypass_note(cfg)
                 ),
                 None,
             );
-            log("Note: failover covers per-domain DNS/route flap; verify targets are distinct origins for real redundancy.", None);
-        } else {
             log(
-                &format!("{}: {}", label_prefix, bases.first().copied().unwrap_or("")),
+                &format!(
+                    "Slot {} upstream: {} | {} | API key: {} | Zstd upload: {}",
+                    slot_idx + 1,
+                    upstream_label(&cfg.upstream_bases),
+                    transport_label(cfg.http3_enabled),
+                    keys_label(cfg),
+                    zstd_label(cfg),
+                ),
                 None,
             );
-        }
-    };
-    if slot_configs.len() == 1 {
-        log_upstreams("Upstream", &cfg0.upstream_bases);
-    }
-    if slot_configs.len() > 1 {
-        for (slot_idx, cfg) in slot_configs.iter().enumerate() {
-            log(&format!(
-                "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {} | souffle_pout: {} | session_filter: {}",
-                slot_idx + 1,
-                if slot_idx == 0 { "deepseek-souffle" } else { "deepseek-sol" },
-                cfg.preset_name,
-                cfg.api_mode.as_str(),
-                if cfg.models.len() > 1 {
-                    format!("{:?} (round-robin)", cfg.models)
-                } else {
-                    cfg.models.first().cloned().unwrap_or_default()
-                },
-                cfg.inject.keys().collect::<Vec<_>>(),
-                cfg.prepend_messages.len(),
-                cfg.append_messages.len(),
-                cfg.degen_repeat,
-                if cfg.souffle_pout { "ON" } else { "OFF" },
-                cfg.session_filter.startup_label()
-            ), None);
-            log_startup_features(cfg);
-            log_upstreams(&format!("Slot {} upstream", slot_idx + 1), &cfg.upstream_bases);
-            {
-                let n = cfg.auth_headers.len();
-                if n > 1 {
-                    log(
-                        &format!("API keys: {} keys loaded, round-robin rotation enabled", n),
-                        None,
-                    );
-                } else {
-                    log("API key: 1 key loaded", None);
-                }
-            }
-            if cfg.http3_enabled {
-                log("Transport: HTTP/3 (QUIC / RFC 9114, 15s keepalive)", None);
-            } else {
-                log("Transport: HTTP/2 (TCP / RFC 9113)", None);
-            }
-            if cfg.zstd_enabled {
-                log(
-                    &format!(
-                        "Zstd upload compression: ON (mzstd level {}, min {}B; source-size-aware hash table, 4MiB bounded retention)",
-                        ZSTD_LEVEL, cfg.zstd_min_bytes
-                    ),
-                    None,
-                );
-            } else {
-                log(
-                    "Zstd upload compression: OFF (preset did not opt in - set \"zstd\": true in config.json, or SOUFFLE_ZSTD=1)",
-                    None,
-                );
-            }
         }
         let routing_note = match (slot_configs[0].api_mode, slot_configs[1].api_mode) {
             (responses::ApiMode::Responses, responses::ApiMode::Responses) =>
@@ -6064,7 +6090,7 @@ async fn main() {
             None,
         );
     } else {
-        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | degen_repeat: {} | souffle_pout: {} | session_filter: {}",
+        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
             cfg0.preset_name,
             cfg0.api_mode.as_str(),
             if cfg0.models.len() > 1 {
@@ -6075,107 +6101,55 @@ async fn main() {
             cfg0.inject.keys().collect::<Vec<_>>(),
             cfg0.prepend_messages.len(),
             cfg0.append_messages.len(),
-            cfg0.degen_repeat,
             if cfg0.souffle_pout { "ON" } else { "OFF" },
-            cfg0.session_filter.startup_label()), None);
-        log_startup_features(cfg0);
-        if cfg0.http3_enabled {
-            log("Transport: HTTP/3 (QUIC / RFC 9114, 15s keepalive)", None);
-        } else {
-            log("Transport: HTTP/2 (TCP / RFC 9113)", None);
-        }
-        {
-            let n = cfg0.auth_headers.len();
-            if n > 1 {
-                log(
-                    &format!("API keys: {} keys loaded, round-robin rotation enabled", n),
-                    None,
-                );
-            } else {
-                log("API key: 1 key loaded", None);
-            }
-        }
-        {
-            let m = cfg0.models.len();
-            if m > 1 {
-                log(
-                    &format!(
-                        "Models: {} upstream models loaded, round-robin rotation enabled ({})",
-                        m,
-                        cfg0.models.join(" <-> ")
-                    ),
-                    None,
-                );
-            }
-        }
-    }
-    log(
-        &format!(
-            "Exposed models: {:?}",
-            exposed_models()
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|m| m["id"].as_str())
-                .collect::<Vec<_>>()
-        ),
-        None,
-    );
-    log(&format!("Max concurrency: {}", cfg0.max_concurrency), None);
-    log(
-        &format!(
-            "Timeouts: connect={:.1}s read={:.1}s",
-            cfg0.connect_timeout.as_secs_f64(),
-
-            cfg0.read_timeout.as_secs_f64()
-        ),
-        None,
-    );
-    log(
-        &format!(
-            "Retry: {} attempts, exponential backoff (base 1.0s)",
-            cfg0.max_retry
-        ),
-        None,
-    );
-    let any_h3 = slot_configs.iter().any(|c| c.http3_enabled);
-    let all_h3 = slot_configs.iter().all(|c| c.http3_enabled);
-    if all_h3 {
+            if cfg0.degen_repeat { "ON" } else { "OFF" },
+            cfg0.session_filter.startup_label(),
+            cfg0.codex.startup_label(),
+            bypass_note(cfg0)), None);
         log(
-            "Engine: axum server + quinn/h3 HTTP/3 upstream (native Rust binary)",
-            None,
-        );
-    } else if any_h3 {
-        log(
-            "Engine: axum server + hybrid HTTP/2 (hyper/h2) & HTTP/3 (quinn/h3) upstream (native Rust binary)",
-            None,
-        );
-    } else {
-        log(
-            "Engine: axum server + hyper/h2 direct HTTP/2 upstream (native Rust binary)",
+            &format!(
+                "Listening on http://{}:{}/v1 → upstream {} | {} | engine: {}",
+                cfg0.host,
+                cfg0.port,
+                upstream_label(&cfg0.upstream_bases),
+                transport_label(cfg0.http3_enabled),
+                engine_label
+            ),
             None,
         );
     }
     if slot_configs.len() == 1 {
-        if cfg0.zstd_enabled {
-            log(
-                &format!(
-                    "Zstd upload compression: ON (mzstd level {}, min {}B; source-size-aware hash table, 4MiB bounded retention)",
-                    ZSTD_LEVEL, cfg0.zstd_min_bytes
-                ),
-                None,
-            );
-        } else {
-            log(
-                "Zstd upload compression: OFF (preset did not opt in - set \"zstd\": true in config.json, or SOUFFLE_ZSTD=1)",
-                None,
-            );
-        }
+        log(
+            &format!("API key: {} | exposed models: {:?}", keys_label(cfg0), exposed),
+            None,
+        );
+    } else {
+        log(&format!("Exposed models: {:?}", exposed), None);
     }
     log(
-        "Hermes trick: model name contains 'deepseek' → reasoning echo enabled",
+        &format!(
+            "Limits: concurrency={} connect={:.1}s read={:.1}s retry={} (exp backoff base 1.0s)",
+            cfg0.max_concurrency,
+            cfg0.connect_timeout.as_secs_f64(),
+            cfg0.read_timeout.as_secs_f64(),
+            cfg0.max_retry
+        ),
         None,
     );
+    if slot_configs.len() == 1 {
+        log(
+            &format!(
+                "Zstd upload: {} | Hermes trick: model name contains 'deepseek' → reasoning echo enabled",
+                zstd_label(cfg0)
+            ),
+            None,
+        );
+    } else {
+        log(
+            "Hermes trick: model name contains 'deepseek' → reasoning echo enabled",
+            None,
+        );
+    }
 
     let (listener,recovery)=bind_with_recovery(&cfg0.host,cfg0.port,||async {
         if recovery_enabled {codex::recovery_service::Service::discover_and_start().await}else{None}

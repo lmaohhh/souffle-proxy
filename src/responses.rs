@@ -890,17 +890,10 @@ fn observe_native_chunk(
     measure_ttft: bool,
     token_timing: &FirstTokenTiming,
     received_at: Instant,
-    req_id: &str,
 ) {
     let generated_delta = observation.feed(chunk, max_body_bytes);
     if measure_ttft && generated_delta {
         let _ = token_timing.record_at(received_at);
-        if let Some(ttft) = token_timing.log_once() {
-            log(
-                &format!("TTFT={ttft:.3}s to first generated delta"),
-                Some(req_id),
-            );
-        }
     }
 }
 
@@ -1013,6 +1006,10 @@ struct NativeStreamGuard {
     token_timing: Arc<FirstTokenTiming>,
     start: Instant,
     cached: Arc<AtomicU64>,
+    // Folded into the terminal DONE line (status/version/hdr/TTFT).
+    header_latency: f64,
+    status: StatusCode,
+    version: http::Version,
 }
 
 impl Drop for NativeStreamGuard {
@@ -1057,7 +1054,13 @@ impl Drop for NativeStreamGuard {
         };
         log(
             &format!(
-                "Responses DONE [{outcome}] chunks={} bytes={:.1}KB elapsed={elapsed:.2}s{token_info}",
+                "Responses DONE [{outcome}]{} chunks={} bytes={:.1}KB elapsed={elapsed:.2}s{token_info}",
+                stream_result_suffix(
+                    self.header_latency,
+                    self.status,
+                    self.version,
+                    &self.token_timing
+                ),
                 self.metrics.chunks.load(Ordering::Relaxed),
                 self.metrics.bytes.load(Ordering::Relaxed) as f64 / 1024.0
             ),
@@ -1138,6 +1141,7 @@ pub(crate) fn forward_error(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward(
     status: StatusCode,
+    version: http::Version,
     headers: HeaderMap,
     mut upstream: BodyStream,
     state: Arc<AppState>,
@@ -1157,10 +1161,6 @@ pub(crate) async fn forward(
         let _active_guard = active_guard;
         return forward_error(&state, status, &headers, read_error_body(upstream).await);
     }
-    log(
-        &format!("Upstream response headers in {header_latency:.2}s."),
-        Some(&req_id),
-    );
     // Transport does not decompress. Negotiate identity explicitly and reject an
     // upstream that violates it, rather than mislabeling compressed bytes as SSE.
     if headers
@@ -1234,7 +1234,9 @@ pub(crate) async fn forward(
         let outcome = if observation.terminal == Terminal::Failed { "FAILED" } else { "OK" };
         log(
             &format!(
-                "Responses non-stream complete [{outcome}] {:.1}KB headers={header_latency:.2}s elapsed={elapsed:.2}s{token_info}",
+                "Responses non-stream complete [{outcome}] {} {:?} hdr={header_latency:.2}s {:.1}KB elapsed={elapsed:.2}s{token_info}",
+                status.as_u16(),
+                version,
                 body.len() as f64 / 1024.0
             ),
             Some(&req_id),
@@ -1255,6 +1257,9 @@ pub(crate) async fn forward(
         req_id: req_id.clone(),
         token_timing: token_timing.clone(),
         start,
+        header_latency,
+        status,
+        version,
     };
     let body = stream! {
         let _permit = permit; let _active_guard = active_guard; let _guard = guard;
@@ -1321,7 +1326,7 @@ pub(crate) async fn forward(
                     let mut malformed_during_drain = false;
                     let mut post_drain_err = None;
                     let mut post_drain_eof = false;
-                    observe_native_chunk(&mut observation, &first, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                    observe_native_chunk(&mut observation, &first, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std());
                     if observation.malformed {
                         terminal.store(2, Ordering::Relaxed);
                         yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE event exceeded max_body_bytes"));
@@ -1355,7 +1360,7 @@ pub(crate) async fn forward(
                                     if extra.is_empty() {
                                         continue;
                                     }
-                                    observe_native_chunk(&mut observation, &extra, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std(), &req_id);
+                                    observe_native_chunk(&mut observation, &extra, preset.config.max_body_bytes, measure_ttft, &token_timing, now.into_std());
                                     if observation.malformed {
                                         malformed_during_drain = true;
                                         break;

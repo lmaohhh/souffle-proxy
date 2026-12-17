@@ -529,6 +529,7 @@ pub(crate) async fn dispatch(
                 }
                 return responses::forward(
                     response.status,
+                    response.version,
                     response.headers,
                     response.body.with_content_length_hint(content_length),
                     state,
