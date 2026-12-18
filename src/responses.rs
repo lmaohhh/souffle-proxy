@@ -1159,6 +1159,20 @@ pub(crate) async fn forward(
     if !status.is_success() {
         let _permit = permit;
         let _active_guard = active_guard;
+        let operation_label = match operation {
+            Operation::Create => "Responses",
+            Operation::Compact => "Responses compact",
+            Operation::InputTokens => "Responses input_tokens",
+            Operation::Messages => "Messages",
+            Operation::Chat => "Chat",
+        };
+        log(
+            &format!(
+                "Native {operation_label} upstream HTTP {} (final; forwarding error response).",
+                status.as_u16()
+            ),
+            Some(&req_id),
+        );
         return forward_error(&state, status, &headers, read_error_body(upstream).await);
     }
     // Transport does not decompress. Negotiate identity explicitly and reject an

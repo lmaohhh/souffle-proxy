@@ -35,9 +35,10 @@ mzstd = { version = "=0.2.17", default-features = false, features = ["std", "dec
 tower = { version = "0.5", features = ["util"] }
 
 [features]
-# Opt-in: treat HTTP 400 as a retryable upstream status. Some relays answer 400 for
-# transient conditions (observed on jasper); the default build must NOT retry it,
-# because a genuinely malformed request would be re-sent max_retry times.
+# Opt-in status retries: HTTP 400 in Chat and HTTP 403 in native APIs. Some relays answer 400 for
+# transient conditions (observed on jasper); malformed 400s would otherwise be resent max_retry
+# times. 403 retries are for operator diagnostics. The default build keeps both statuses terminal
+# on status alone.
 retry-400 = []
 
 [lints.rust]

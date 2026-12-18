@@ -277,7 +277,13 @@ async fn near_misses_other_operations_and_200_never_gain_a_loop_retry_h2_h3() {
                 forbidden,
                 failed,
             ] {
-                assert_last_reply(http3, codex, "/responses", INPUT, vec![reply], 4).await;
+                let retry_403 = reply.status == 403 && cfg!(feature = "retry-400");
+                let replies = if retry_403 {
+                    vec![reply, ok_reply()]
+                } else {
+                    vec![reply]
+                };
+                assert_last_reply(http3, codex, "/responses", INPUT, replies, 4).await;
             }
             for path in ["/responses/compact", "/v1/responses/input_tokens"] {
                 assert_last_reply(

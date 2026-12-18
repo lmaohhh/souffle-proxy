@@ -764,9 +764,8 @@ fn log_verbose() -> bool {
     })
 }
 
-/// Status-only native retries. HTTP 400 needs separate, body-specific proof;
-/// it is never retryable on status alone in native mode.
-fn is_retryable_native_upstream_status(status: u16) -> bool {
+/// Shared transient statuses used by the Chat and native request paths.
+fn is_retryable_common_upstream_status(status: u16) -> bool {
     status == 429
         || (500..=504).contains(&status)
         || status == 522
@@ -774,16 +773,26 @@ fn is_retryable_native_upstream_status(status: u16) -> bool {
         || status == 529
 }
 
+/// Status-only native retries. HTTP 400 still needs separate, body-specific proof;
+/// the opt-in retry-400 build also enables bounded 403 retries for native APIs.
+fn is_retryable_native_upstream_status(status: u16) -> bool {
+    is_retryable_common_upstream_status(status) || (cfg!(feature = "retry-400") && status == 403)
+}
+
 /// Chat's optional retry-400 policy must not spill into native Responses.
 fn is_retryable_upstream_status(status: u16) -> bool {
-    is_retryable_native_upstream_status(status)
-        || (cfg!(feature = "retry-400") && status == 400)
+    is_retryable_common_upstream_status(status) || (cfg!(feature = "retry-400") && status == 400)
 }
 
 #[cfg(test)]
 #[test]
-fn native_retryable_statuses_exclude_retry_400_feature() {
+fn native_retryable_statuses_respect_retry_400_feature() {
     assert!(is_retryable_native_upstream_status(429));
+    assert_eq!(
+        is_retryable_native_upstream_status(403),
+        cfg!(feature = "retry-400"),
+        "403 retry must be gated by the retry-400 build"
+    );
     assert!(is_retryable_native_upstream_status(500));
     assert!(is_retryable_native_upstream_status(504));
     assert!(!is_retryable_native_upstream_status(400));
@@ -9188,6 +9197,10 @@ mod tests {
         assert!(is_retryable_upstream_status(522));
         assert!(is_retryable_upstream_status(529));
         assert!(!is_retryable_upstream_status(401));
+        assert!(
+            !is_retryable_upstream_status(403),
+            "403 retry is native-only"
+        );
         assert!(!is_retryable_upstream_status(404));
         // 400 is final unless the retry-400 feature is compiled in.
         assert_eq!(

@@ -601,6 +601,7 @@ async fn native_h3_preserves_wire_and_obeys_status_retry_budget() {
         (200, "text/event-stream", sse, true),
         (429, "application/json", r#"{"error":{"code":"rate_limit_exceeded","message":"synthetic fixture"}}"#.to_owned(), true),
         (524, "application/json", r#"{"error":{"code":"provider_timeout","message":"synthetic fixture"}}"#.to_owned(), false),
+        (403, "application/json", r#"{"error":{"message":"synthetic forbidden response"}}"#.to_owned(), true),
     ] {
         let fixture = h3_server(Reply {
             status,
@@ -620,7 +621,13 @@ async fn native_h3_preserves_wire_and_obeys_status_retry_budget() {
         assert_eq!(response.headers()["retry-after"], "17");
         assert_eq!(axum::body::to_bytes(response.into_body(), 8192).await.unwrap(), wire);
         let records = fixture.captured.lock().unwrap();
-        let expected_attempts = if crate::is_retryable_native_upstream_status(status) { 2 } else { 1 };
+        let expected_attempts = if status == 403 {
+            if cfg!(feature = "retry-400") { 2 } else { 1 }
+        } else if crate::is_retryable_native_upstream_status(status) {
+            2
+        } else {
+            1
+        };
         assert_eq!(records.len(), expected_attempts, "native status {status}");
         assert!(records.iter().all(|record| record.body == records[0].body));
         assert_eq!(records[0].path, "/custom/v1/responses?fixture=h3");
