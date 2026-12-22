@@ -774,14 +774,16 @@ fn is_retryable_common_upstream_status(status: u16) -> bool {
 }
 
 /// Status-only native retries. HTTP 400 still needs separate, body-specific proof;
-/// the opt-in retry-400 build also enables bounded 403 retries for native APIs.
+/// the opt-in retry-400 build also enables bounded 403/404 retries for native APIs.
 fn is_retryable_native_upstream_status(status: u16) -> bool {
-    is_retryable_common_upstream_status(status) || (cfg!(feature = "retry-400") && status == 403)
+    is_retryable_common_upstream_status(status)
+        || (cfg!(feature = "retry-400") && matches!(status, 403 | 404))
 }
 
 /// Chat's optional retry-400 policy must not spill into native Responses.
 fn is_retryable_upstream_status(status: u16) -> bool {
-    is_retryable_common_upstream_status(status) || (cfg!(feature = "retry-400") && status == 400)
+    is_retryable_common_upstream_status(status)
+        || (cfg!(feature = "retry-400") && matches!(status, 400 | 404))
 }
 
 #[cfg(test)]
@@ -796,7 +798,11 @@ fn native_retryable_statuses_respect_retry_400_feature() {
     assert!(is_retryable_native_upstream_status(500));
     assert!(is_retryable_native_upstream_status(504));
     assert!(!is_retryable_native_upstream_status(400));
-    assert!(!is_retryable_native_upstream_status(404));
+    assert_eq!(
+        is_retryable_native_upstream_status(404),
+        cfg!(feature = "retry-400"),
+        "native 404 retry must be gated by the retry-400 build"
+    );
 }
 
 fn retry_delay(attempt: usize) -> Duration {
@@ -9201,7 +9207,11 @@ mod tests {
             !is_retryable_upstream_status(403),
             "403 retry is native-only"
         );
-        assert!(!is_retryable_upstream_status(404));
+        assert_eq!(
+            is_retryable_upstream_status(404),
+            cfg!(feature = "retry-400"),
+            "404 retry must be gated by the retry-400 build"
+        );
         // 400 is final unless the retry-400 feature is compiled in.
         assert_eq!(
             is_retryable_upstream_status(400),
