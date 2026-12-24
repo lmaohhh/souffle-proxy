@@ -344,7 +344,7 @@ The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). 
 | Unattended use | Always pass `--headless --preset NAME`; `default` does not excuse a missing headless preset. |
 | Two chat presets | Pass two names; local `deepseek-sol` selects slot 2, other IDs slot 1. |
 | Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
-| Chat HTTP 400 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry Chat 400s. |
+| Chat HTTP 400/401 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry Chat 400/401s. |
 | Native API HTTP 403 | The same `retry-400` feature opts into status-only 403 retries under the configured attempt budget/backoff. Each retry logs the upstream status and a bounded error-body preview with its request ID. Default builds forward 403 without retry; native HTTP 400 remains governed by its separate exact-response rule. |
 | Responses Create HTTP 400 | With or without `souffle-codex`, an exact upstream-loop diagnostic can retry at most twice **inside** `SOUFFLE_MAX_RETRY`, with normal backoff. The Chat flag has no effect. See below. |
 | Other native HTTP 400 | Terminal, including `This conversation has reached 100 model turns.` Existing Codex Create recovery for selected structured session/request-limit errors is separate. Compact, input tokens and Messages do not use the loop exception. |

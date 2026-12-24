@@ -263,7 +263,7 @@ compatibility or non-Windows protocol/platform parity is certified here.
 
 An ordinary `cargo build --release --locked` produces a usable optimized binary;
 PGO is optional, not a prerequisite for using `souffle-codex`. Add
-`--features retry-400` opts into Chat HTTP 400 retries and native API HTTP 403
+`--features retry-400` opts into Chat HTTP 400/401 retries and native API HTTP 403
 status retries. Default builds do neither. Each native 403 retry logs the upstream
 status and a bounded error-body preview under the request ID. The flag does not
 make native HTTP 400 retryable without its separate exact-response proof, or

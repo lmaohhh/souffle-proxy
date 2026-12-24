@@ -781,9 +781,11 @@ fn is_retryable_native_upstream_status(status: u16) -> bool {
 }
 
 /// Chat's optional retry-400 policy must not spill into native Responses.
+/// 401 joins under the same flag: relays (and gateway key pools rotating
+/// credentials) can answer a transient 401 that a backoff retry rides out.
 fn is_retryable_upstream_status(status: u16) -> bool {
     is_retryable_common_upstream_status(status)
-        || (cfg!(feature = "retry-400") && matches!(status, 400 | 404))
+        || (cfg!(feature = "retry-400") && matches!(status, 400 | 401 | 404))
 }
 
 #[cfg(test)]
@@ -9202,7 +9204,13 @@ mod tests {
         assert!(is_retryable_upstream_status(504));
         assert!(is_retryable_upstream_status(522));
         assert!(is_retryable_upstream_status(529));
-        assert!(!is_retryable_upstream_status(401));
+        // 401 is final unless the retry-400 feature is compiled in (transient
+        // relay/gateway auth blips retry with backoff like Chat 400/404).
+        assert_eq!(
+            is_retryable_upstream_status(401),
+            cfg!(feature = "retry-400"),
+            "401 must be retryable only in the retry-400 build"
+        );
         assert!(
             !is_retryable_upstream_status(403),
             "403 retry is native-only"
