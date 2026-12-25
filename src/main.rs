@@ -1119,7 +1119,7 @@ fn chat_sse_line_has_error(line: &[u8]) -> bool {
     let Some(data) = line.strip_prefix(b"data:") else {
         return false;
     };
-    if !data.windows(7).any(|part| part == b"\"error\"") {
+    if FINDER_ERROR.find(data).is_none() {
         return false;
     }
     #[derive(serde::Deserialize)]
@@ -1157,6 +1157,8 @@ fn apply_nocache_headers(headers: &mut HeaderMap) {
     );
 }
 
+static FINDER_ERROR: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\"error\""));
 static FINDER_USAGE: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"\"usage\""));
 static FINDER_CONTENT: LazyLock<memchr::memmem::Finder<'static>> =
@@ -6423,6 +6425,9 @@ mod tests {
             let frames = [
                 r#"data: {"choices":[{"delta":{"content":"hé🦀"}}]}"#,
                 r#"data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"reasoning_tokens":1}}"#,
+                r#"data: {"choices":[{"delta":{"content":"error"}}]}"#,
+                r#"data: {"metadata":{"error":true},"error":null}"#,
+                r#"data: {"error":{"message":"generation failed"}}"#,
                 "event: error",
                 "data: [DONE]",
             ];
@@ -6452,7 +6457,7 @@ mod tests {
                 );
                 assert_eq!(
                     chat_sse_test_error_and_done_counts(),
-                    (1, 1),
+                    (2, 1),
                     "error/DONE handling changed at {label} byte split {split_at}"
                 );
                 assert!(
