@@ -298,7 +298,9 @@ fn decode_query(raw: &str) -> String {
         decoded.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    // [1.99] Reuses the Vec's allocation in place when the bytes are valid
+    // UTF-8 (the overwhelmingly common case) instead of always copying.
+    String::from_utf8_lossy_owned(decoded)
 }
 
 // Fixed deterministic priority, independent of HeaderMap iteration or alias

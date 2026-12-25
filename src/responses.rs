@@ -591,8 +591,8 @@ pub(crate) async fn raw_path(
         Ok(permit) => permit,
         Err(e) => return local_error(&state, StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
     };
-    log(
-        &format!(
+    log_args(
+        format_args!(
             "POST native Responses {:?} size={:.1}KB stream={stream}",
             options.operation,
             raw_len as f64 / 1024.0
@@ -811,6 +811,7 @@ impl Observation {
         if let Some(data) = line.strip_prefix(b"data:") {
             let data = data.strip_prefix(b" ").unwrap_or(data);
             if self.data.len().saturating_add(data.len()).saturating_add(1) > limit {
+                core::hint::cold_path();
                 self.malformed = true;
                 self.data.clear();
                 return false;
@@ -840,6 +841,7 @@ impl Observation {
                 if let Some(end) = end {
                     let len = end + 1;
                     if len > limit {
+                        core::hint::cold_path();
                         self.malformed = true;
                         self.data.clear();
                         return generated_delta;
@@ -857,6 +859,7 @@ impl Observation {
             // are borrowed synchronously from the transport chunk.
             let len = end.map_or(chunk.len(), |end| end + 1);
             if self.buffer.len().saturating_add(len) > limit {
+                core::hint::cold_path();
                 self.malformed = true;
                 self.buffer.clear();
                 self.data.clear();
@@ -1052,8 +1055,8 @@ impl Drop for NativeStreamGuard {
             2 => "FAILED",
             _ => "CANCELLED",
         };
-        log(
-            &format!(
+        log_args(
+            format_args!(
                 "Responses DONE [{outcome}]{} chunks={} bytes={:.1}KB elapsed={elapsed:.2}s{token_info}",
                 stream_result_suffix(
                     self.header_latency,
@@ -1246,9 +1249,10 @@ pub(crate) async fn forward(
             .total_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
         let outcome = if observation.terminal == Terminal::Failed { "FAILED" } else { "OK" };
-        log(
-            &format!(
-                "Responses non-stream complete [{outcome}] {} {:?} hdr={header_latency:.2}s {:.1}KB elapsed={elapsed:.2}s{token_info}",
+        log_args(
+            format_args!(
+                "Responses non-stream complete [{outcome}] {} {:?} \
+                 hdr={header_latency:.2}s {:.1}KB elapsed={elapsed:.2}s{token_info}",
                 status.as_u16(),
                 version,
                 body.len() as f64 / 1024.0

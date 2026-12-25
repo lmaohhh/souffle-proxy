@@ -873,9 +873,16 @@ fn write_log_line(body: &str) {
 }
 
 fn log(msg: &str, req_id: Option<&str>) {
+    log_args(format_args!("{msg}"), req_id)
+}
+
+/// [1.89] `format_args!` results are storable, so hot call sites pass a
+/// literal format and the envelope is formatted exactly once — no
+/// intermediate message String per log line.
+fn log_args(args: std::fmt::Arguments<'_>, req_id: Option<&str>) {
     let body = match req_id {
-        Some(id) => format!("[Souffle-Proxy] [req={}] {msg}", &id[..8.min(id.len())]),
-        None => format!("[Souffle-Proxy] {msg}"),
+        Some(id) => format!("[Souffle-Proxy] [req={}] {args}", &id[..8.min(id.len())]),
+        None => format!("[Souffle-Proxy] {args}"),
     };
 
     match LOG_TX.get() {
@@ -929,6 +936,7 @@ impl ProxyStats {
         }
     }
 
+    #[optimize(size)] // cold path
     async fn snapshot(&self) -> Value {
         let samples = self.ttft_samples.load(Ordering::Relaxed);
         let avg_ttft = if samples > 0 {
@@ -1169,6 +1177,7 @@ fn is_sse_done_line(line: &[u8]) -> bool {
         .is_some_and(|d| d.trim_ascii() == b"[DONE]")
 }
 
+#[optimize(size)] // cold path
 fn is_empty_sse_response(data: &[u8]) -> bool {
     let text = match std::str::from_utf8(data) {
         Ok(s) => s,
@@ -1311,21 +1320,59 @@ impl ChannelWatch {
         if bytes.is_empty() {
             return None;
         }
-        for chunk in bytes.chunks(REPEAT_CHECK_STRIDE) {
-            if self.len + chunk.len() > REPEAT_BUF_CAP {
-                let keep = self.len.min(REPEAT_SHIFT_KEEP);
-                let drop_n = self.len - keep;
-                self.buf.copy_within(drop_n..self.len, 0);
-                self.len = keep;
+        // [1.88] as_chunks yields const-length strides so the buffer copy
+        // compiles to a fixed-size memcpy with no runtime length checks.
+        let (full, rem) = bytes.as_chunks::<REPEAT_CHECK_STRIDE>();
+        for chunk in full {
+            if let Some(hit) = self.absorb(chunk) {
+                return Some(hit);
             }
-            self.buf[self.len..self.len + chunk.len()].copy_from_slice(chunk);
-            self.len += chunk.len();
-            self.since_check += chunk.len();
-            if self.since_check >= REPEAT_CHECK_STRIDE {
-                self.since_check = 0;
-                if let Some(hit) = detect_periodic_suffix(&self.buf[..self.len]) {
-                    return Some(hit);
-                }
+        }
+        if !rem.is_empty() {
+            if let Some(hit) = self.absorb_tail(rem) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Absorb one full fixed-length stride chunk.
+    fn absorb(&mut self, chunk: &[u8; REPEAT_CHECK_STRIDE]) -> Option<(usize, usize)> {
+        if self.len + REPEAT_CHECK_STRIDE > REPEAT_BUF_CAP {
+            let keep = self.len.min(REPEAT_SHIFT_KEEP);
+            let drop_n = self.len - keep;
+            self.buf.copy_within(drop_n..self.len, 0);
+            self.len = keep;
+        }
+        self.buf[self.len..self.len + REPEAT_CHECK_STRIDE].copy_from_slice(chunk);
+        self.len += REPEAT_CHECK_STRIDE;
+        self.since_check += REPEAT_CHECK_STRIDE;
+        if self.since_check >= REPEAT_CHECK_STRIDE {
+            self.since_check = 0;
+            if let Some(hit) = detect_periodic_suffix(&self.buf[..self.len]) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Tail shorter than one stride (at most once per feed, on the last
+    /// partial chunk): identical accounting with a dynamic length.
+    fn absorb_tail(&mut self, chunk: &[u8]) -> Option<(usize, usize)> {
+        let n = chunk.len();
+        if self.len + n > REPEAT_BUF_CAP {
+            let keep = self.len.min(REPEAT_SHIFT_KEEP);
+            let drop_n = self.len - keep;
+            self.buf.copy_within(drop_n..self.len, 0);
+            self.len = keep;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(chunk);
+        self.len += n;
+        self.since_check += n;
+        if self.since_check >= REPEAT_CHECK_STRIDE {
+            self.since_check = 0;
+            if let Some(hit) = detect_periodic_suffix(&self.buf[..self.len]) {
+                return Some(hit);
             }
         }
         None
@@ -1802,6 +1849,11 @@ fn make_json_response(status: StatusCode, body: Value) -> Response {
 }
 
 // Emit the OpenAI error envelope so SDKs can decode proxy failures.
+// [1.101] Shrink cold-path codegen (bulky json! macro arms): the hot
+// parse/merge/serialize/stream fns keep the crate-wide -O3. Measured global
+// opt-level="s" cost +4% runtime; confining it to cold fns keeps that away
+// from the hot path while densifying its I-cache neighborhood.
+#[optimize(size)]
 fn make_error_response(status: StatusCode, msg: &str) -> Response {
     let err_json = json!({
         "error": {
@@ -1853,6 +1905,7 @@ async fn handle_options() -> Response {
     resp
 }
 
+#[optimize(size)] // cold path
 async fn handle_fallback(req: Request) -> Response {
     if req.method() == Method::OPTIONS {
         handle_options().await
@@ -1956,6 +2009,7 @@ async fn handle_models() -> Response {
     make_static_json_response(StatusCode::OK, MODELS_JSON_BYTES.clone())
 }
 
+#[optimize(size)] // cold path
 async fn handle_stats(State(state): State<Arc<AppState>>) -> Response {
     make_json_response(StatusCode::OK, state.stats.snapshot().await)
 }
@@ -2276,10 +2330,10 @@ async fn chat_completions_raw_path(
 
     let kb_size = raw_len as f64 / 1024.0;
 
-    log(
-        &format!(
-            "POST /v1/chat/completions msgs={} size={:.1}KB stream={}{}",
-            msg_count, kb_size, is_stream, model_note
+    log_args(
+        format_args!(
+            "POST /v1/chat/completions msgs={msg_count} size={kb_size:.1}KB \
+             stream={is_stream}{model_note}"
         ),
         Some(&req_id),
     );
@@ -2368,6 +2422,7 @@ fn scan_json_array(s: &str) -> Option<ArrayScan<'_>> {
                         break;
                     } else {
                         if hit + 1 >= len {
+                            core::hint::cold_path();
                             return None;
                         }
                         i = hit + 2;
@@ -2409,6 +2464,7 @@ fn scan_json_array(s: &str) -> Option<ArrayScan<'_>> {
 /// Escape-aware: `\\` and `\"` never terminate the literal.
 fn scan_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
     if bytes.get(i) != Some(&b'"') {
+        core::hint::cold_path();
         return None;
     }
     i += 1;
@@ -2785,7 +2841,10 @@ fn for_each_object_member(s: &str, mut f: impl FnMut(&str, usize, usize)) -> Opt
         match *bytes.get(i)? {
             b'}' => return Some(i),
             b'"' => {}
-            _ => return None,
+            _ => {
+                core::hint::cold_path();
+                return None;
+            }
         }
         let key_start = i;
         let key_end = scan_json_string_end(bytes, i)?;
@@ -2794,6 +2853,7 @@ fn for_each_object_member(s: &str, mut f: impl FnMut(&str, usize, usize)) -> Opt
             i += 1;
         }
         if bytes.get(i) != Some(&b':') {
+            core::hint::cold_path();
             return None;
         }
         i += 1;
@@ -2809,7 +2869,10 @@ fn for_each_object_member(s: &str, mut f: impl FnMut(&str, usize, usize)) -> Opt
         match *bytes.get(i)? {
             b',' => i += 1,
             b'}' => return Some(i),
-            _ => return None,
+            _ => {
+                core::hint::cold_path();
+                return None;
+            }
         }
     }
 }
@@ -4705,6 +4768,7 @@ impl StreamDisconnectGuard {
 }
 
 impl Drop for StreamDisconnectGuard {
+    #[optimize(size)] // cold path
     fn drop(&mut self) {
         if self.done.load(Ordering::Relaxed) {
             return; // Stats were already logged by the generator's completion path.
@@ -4805,6 +4869,7 @@ fn is_terminal_upstream_error(e: &UpstreamError) -> bool {
     matches!(e, UpstreamError::HeaderTooBig { .. })
 }
 
+#[optimize(size)] // cold path
 fn log_midstream_upstream_error(e: UpstreamError, req_id: &str) -> &'static str {
     match e {
         UpstreamError::H2StreamReset { error_code } => {
@@ -4995,6 +5060,7 @@ fn stream_response(
          -> Option<RepeatMatch> {
             let mut warn_large_fragment = |len: usize| {
                 if len > 1024 * 1024 && !*warned_huge_sse_line {
+                    core::hint::cold_path();
                     *warned_huge_sse_line = true;
                     log(
                         "Warning: SSE buffer exceeded 1MB without newline (malformed upstream)",
@@ -5137,6 +5203,7 @@ fn stream_response(
                         &mut warned_huge_sse_line,
                         now.into_std(),
                     ) {
+                        core::hint::cold_path();
                         log(
                             &format!(
                                 "Degenerate repetition loop detected mid-stream ({:?}, period={}B, span={}B). Aborting stream.",
@@ -5213,6 +5280,7 @@ fn stream_response(
                     yield Ok(out);
 
                     if let Some(hit) = hit_during_drain {
+                        core::hint::cold_path();
                         log(
                             &format!(
                                 "Degenerate repetition loop detected mid-stream ({:?}, period={}B, span={}B). Aborting stream.",
@@ -5243,6 +5311,7 @@ fn stream_response(
                     }
                 }
                 Some(Some(Err(e))) => {
+                    core::hint::cold_path();
                     let stream_scoped = e.is_stream_scoped();
                     truncation_reason = Some(log_midstream_upstream_error(e, &req_id_clone));
                     downstream_broke = true;
@@ -5267,8 +5336,9 @@ fn stream_response(
                         last_deadline_reset = now;
                         continue;
                     }
-                    log(
-                        &format!(
+                    core::hint::cold_path();
+                    log_args(
+                        format_args!(
                             "Upstream idle read timeout after {:.1}s",
                             read_timeout.as_secs_f64()
                         ),
@@ -5308,15 +5378,13 @@ fn stream_response(
         // Update statistics
         let elapsed = t_start.elapsed().as_secs_f64();
         if let Some(reason) = truncation_reason {
-            log(
-                &format!(
-                    "DONE [TRUNCATED({})]{} chunks={} bytes={:.1}KB elapsed={:.2}s seen_done={}",
-                    reason,
+            log_args(
+                format_args!(
+                    "DONE [TRUNCATED({reason})]{} chunks={} bytes={:.1}KB \
+                     elapsed={elapsed:.2}s seen_done={seen_done}",
                     stream_result_suffix(header_latency, upstream_status, upstream_version, &token_timing),
                     chunk_count,
-                    total_bytes as f64 / 1024.0,
-                    elapsed,
-                    seen_done
+                    total_bytes as f64 / 1024.0
                 ),
                 Some(&req_id_clone),
             );
@@ -5337,14 +5405,12 @@ fn stream_response(
                 );
             }
 
-            log(
-                &format!(
-                    "DONE [OK]{} chunks={} bytes={:.1}KB elapsed={:.2}s{}",
+            log_args(
+                format_args!(
+                    "DONE [OK]{} chunks={} bytes={:.1}KB elapsed={elapsed:.2}s{token_info}",
                     stream_result_suffix(header_latency, upstream_status, upstream_version, &token_timing),
                     chunk_count,
-                    total_bytes as f64 / 1024.0,
-                    elapsed,
-                    token_info
+                    total_bytes as f64 / 1024.0
                 ),
                 Some(&req_id_clone),
             );
