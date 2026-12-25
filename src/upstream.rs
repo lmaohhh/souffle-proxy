@@ -595,7 +595,7 @@ impl tokio::io::AsyncWrite for UpstreamStream {
 #[derive(Clone)]
 struct ActiveConn {
     id: u64,
-    target_base: String,
+    target_base: Arc<str>,
     handle: h2::client::SendRequest<Bytes>,
     last_goaway: Arc<AtomicI64>,
     /// Set by the connection's keepalive task when a PING went unanswered past
@@ -887,7 +887,7 @@ impl H2Client {
 
         Ok(ActiveConn {
             id: next_conn_id(),
-            target_base: target.base_url.clone(),
+            target_base: Arc::from(target.base_url.as_str()),
             handle: send_req,
             last_goaway,
             wedge_flag,
@@ -913,9 +913,12 @@ impl H2Client {
                     last_err = Some(e);
                     if n > 1 {
                         let next = self.rotate_target();
-                        eprintln!(
-                            "[Souffle-Proxy] Upstream connect failed for {}; failing over to {}",
-                            target.base_url, next
+                        crate::log(
+                            &format!(
+                                "Upstream connect failed for {}; failing over to {}",
+                                target.base_url, next
+                            ),
+                            None,
                         );
                     }
                 }
@@ -1097,7 +1100,7 @@ impl H2Client {
 #[derive(Clone)]
 struct ActiveH3Conn {
     id: u64,
-    target_base: String,
+    target_base: Arc<str>,
     send_req: h3::client::SendRequest<h3_submission::OpenStreams, Bytes>,
     quinn_conn: quinn::Connection,
     last_goaway: Arc<AtomicI64>,
@@ -1402,7 +1405,7 @@ impl H3Client {
 
         Ok(ActiveH3Conn {
             id: next_conn_id(),
-            target_base: target.base_url.clone(),
+            target_base: Arc::from(target.base_url.as_str()),
             send_req,
             quinn_conn: quinn_conn_handle,
             last_goaway,
@@ -1456,9 +1459,12 @@ impl H3Client {
                     last_err = Some(e);
                     if n > 1 {
                         let next = self.rotate_target();
-                        eprintln!(
-                            "[Souffle-Proxy] Upstream H3 connect failed for {}; failing over to {}",
-                            target.base_url, next
+                        crate::log(
+                            &format!(
+                                "Upstream H3 connect failed for {}; failing over to {}",
+                                target.base_url, next
+                            ),
+                            None,
                         );
                     }
                 }
@@ -1641,8 +1647,8 @@ impl UpstreamClient {
     /// changes again before send; do not alias one account/base and submit another.
     pub(crate) async fn controlled_target(&self) -> Result<String, UpstreamError> {
         match self {
-            Self::H2(c) => c.get_or_connect().await.map(|conn| conn.target_base),
-            Self::H3(c) => c.get_connection().await.map(|conn| conn.target_base),
+            Self::H2(c) => c.get_or_connect().await.map(|conn| conn.target_base.to_string()),
+            Self::H3(c) => c.get_connection().await.map(|conn| conn.target_base.to_string()),
         }
     }
 

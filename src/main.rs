@@ -2116,6 +2116,7 @@ async fn handle_chat_completions(State(state): State<Arc<AppState>>, request: Re
 /// ("deepseek-sol" → slot 2) so dual-chat deployments keep their routing; otherwise the
 /// first eligible slot wins. Falls back to slot 0 when nothing is eligible, letting the
 /// caller's mode guard explain the mismatch instead of silently substituting a model.
+#[cfg(test)] // only tests exercise the slice-shaped matcher directly now
 fn select_slot_index_modes(
     requested_model: &str,
     modes: &[responses::ApiMode],
@@ -2132,8 +2133,18 @@ fn select_slot_index(
     requested_model: &str,
     wanted: responses::ApiMode,
 ) -> usize {
-    let modes: Vec<responses::ApiMode> = state.slots.iter().map(|s| s.config.api_mode).collect();
-    select_slot_index_modes(requested_model, &modes, wanted)
+    // Scan the slots directly: collecting a Vec<ApiMode> here allocated on
+    // every request only to hand a slice to the mode matcher.
+    if requested_model == "deepseek-sol"
+        && state.slots.get(1).is_some_and(|s| s.config.api_mode == wanted)
+    {
+        return 1;
+    }
+    state
+        .slots
+        .iter()
+        .position(|s| s.config.api_mode == wanted)
+        .unwrap_or(0)
 }
 
 /// Owned-RawValue chat-completions hot path.
