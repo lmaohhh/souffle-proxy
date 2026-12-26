@@ -286,36 +286,81 @@ fn reject_top_level_context(map: &BTreeMap<String, Box<RawValue>>) -> Result<(),
     Ok(())
 }
 
-fn reject_input_references(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
-    if let Some(input) = map.get("input") {
-        if input.get().trim_start().starts_with('[') {
-            #[cfg(test)]
-            INPUT_VALIDATIONS.set(INPUT_VALIDATIONS.get() + 1);
-            let items: Vec<&RawValue> =
-                serde_json::from_str(input.get()).map_err(|e| format!("Invalid input: {e}"))?;
-            for item in items {
-                if let Ok(probe) = serde_json::from_str::<ItemProbe>(item.get()) {
-                    #[cfg(test)]
-                    PROBED_ITEM_FIELDS.set(
-                        PROBED_ITEM_FIELDS.get()
-                            + usize::from(probe.kind.is_some())
-                            + usize::from(probe.id)
-                            + usize::from(probe.role)
-                            + usize::from(probe.content),
-                    );
-                    let explicit_reference = probe.kind.as_ref().and_then(Value::as_str)
-                        == Some("item_reference");
-                    // ItemReference.type is optional. A complete implicit
-                    // message may also have an id, so retain role/content items.
-                    let implicit_reference = probe.id
-                        && probe.kind.is_none()
-                        && !(probe.role && probe.content);
-                    if explicit_reference || implicit_reference {
-                        return Err("Stateless Responses cannot resolve item_reference; send the complete item".into());
-                    }
-                }
+impl ItemProbe {
+    fn is_reference(&self) -> bool {
+        #[cfg(test)]
+        PROBED_ITEM_FIELDS.set(
+            PROBED_ITEM_FIELDS.get()
+                + usize::from(self.kind.is_some())
+                + usize::from(self.id)
+                + usize::from(self.role)
+                + usize::from(self.content),
+        );
+        // ItemReference.type is optional. A complete implicit message may also
+        // have an id, so retain role/content items.
+        self.kind.as_ref().and_then(Value::as_str) == Some("item_reference")
+            || (self.id && self.kind.is_none() && !(self.role && self.content))
+    }
+}
+
+#[derive(Default)]
+struct InputReferences {
+    checked: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut InputReferences {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a Responses input array")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while let Some(item) = seq.next_element::<ItemProbe>()? {
+            if item.is_reference() {
+                // Consume the rest without probing: serde still expects the closing ']'.
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                return Ok(true);
             }
+            self.checked += 1;
         }
+        Ok(false)
+    }
+}
+
+// The typed scan can fail on opaque items (including non-objects). Preserve the
+// per-item policy: ignore only the unprobeable item, never the rest of the array.
+#[cold]
+fn opaque_input_has_reference(input: &str, checked: usize) -> Result<bool, String> {
+    let items: Vec<&RawValue> =
+        serde_json::from_str(input).map_err(|e| format!("Invalid input: {e}"))?;
+    // The typed scan already ruled out references in this prefix.
+    Ok(items.into_iter().skip(checked).any(|item| {
+        serde_json::from_str::<ItemProbe>(item.get()).is_ok_and(|probe| probe.is_reference())
+    }))
+}
+
+fn reject_input_references(map: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
+    use serde::Deserializer;
+
+    let Some(input) = map.get("input") else {
+        return Ok(());
+    };
+    let raw = input.get().trim_start();
+    if !raw.starts_with('[') {
+        return Ok(());
+    }
+    #[cfg(test)]
+    INPUT_VALIDATIONS.set(INPUT_VALIDATIONS.get() + 1);
+    // The outer payload already validated this RawValue. Probe object histories
+    // in a single pass without indexing or reserializing their contents.
+    let mut scan = InputReferences::default();
+    let found = match serde_json::Deserializer::from_str(raw).deserialize_seq(&mut scan) {
+        Ok(found) => found,
+        Err(_) => opaque_input_has_reference(raw, scan.checked)?,
+    };
+    if found {
+        return Err("Stateless Responses cannot resolve item_reference; send the complete item".into());
     }
     Ok(())
 }
@@ -1784,6 +1829,49 @@ mod tests {
                 (top_level_passes, 1, 4),
                 "operation {operation:?}: unchanged input must be probed once, retaining only type/id/role/content"
             );
+        }
+    }
+
+    #[test]
+    fn native_item_probe_does_not_revisit_items_before_an_opaque_value() {
+        let source = r#"{"input":[{"type":"message","id":"first"},null,{"id":"last"}]}"#;
+        let map = serde_json::from_str(source).unwrap();
+        reset_validation_counts();
+        assert_eq!(
+            reject_input_references(&map).unwrap_err(),
+            "Stateless Responses cannot resolve item_reference; send the complete item"
+        );
+        assert_eq!(validation_counts(), (0, 1, 3));
+    }
+
+    #[test]
+    fn native_item_probe_checks_every_item_without_rewriting_opaque_values() {
+        // An array may contain values which can't be deserialized into a
+        // typed probe. They must not mask references in other positions.
+        let opaque = [
+            r#"null"#,
+            r#"[1,{"id":"nested"}]"#,
+            r#"1e400"#,
+            r#""\ud800""#,
+            r#"{"type":1e400,"id":"opaque"}"#,
+            r#"{"type":"item_reference","type":"message","id":"m"}"#,
+            r#"{"content":{"id":"nested"},"role":null,"id":null}"#,
+        ];
+        let reference = r#"{"type":null,"i\u0064":"late"}"#;
+        for raw in opaque {
+            let complete = r#"{"id":"x","role":"assistant","content":[]}"#;
+            let valid = format!("[ {complete}, {raw}, {complete} ]");
+            let map = BTreeMap::from([("input".to_owned(), RawValue::from_string(valid.clone()).unwrap())]);
+            assert_eq!(reject_input_references(&map), Ok(()), "{raw}");
+            assert_eq!(map["input"].get(), valid);
+            for items in [format!("[{raw},{reference}]"), format!("[{reference},{raw}]")] {
+                let map = BTreeMap::from([("input".to_owned(), RawValue::from_string(items).unwrap())]);
+                assert_eq!(
+                    reject_input_references(&map).unwrap_err(),
+                    "Stateless Responses cannot resolve item_reference; send the complete item",
+                    "opaque sibling {raw}"
+                );
+            }
         }
     }
 

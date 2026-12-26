@@ -333,7 +333,7 @@ async fn nayumi_native_status_retries_reuse_one_reservation_on_h2_and_h3() {
 }
 
 #[tokio::test]
-async fn nayumi_enabled_keeps_native_sse_bytes_and_does_not_replay_404() {
+async fn nayumi_enabled_keeps_native_sse_bytes_and_respects_404_retry_policy() {
     for (status, streaming, content_type, wire) in [
         (200, true, "text/event-stream", format!("event: future.event\ndata: {{\"type\":\"future.event\",\"status\":\"opaque\"}}\n\n{}", completed())),
         (404, false, "application/json", r#"{"error":{"code":"not_found","message":"synthetic"}}"#.to_owned()),
@@ -344,10 +344,24 @@ async fn nayumi_enabled_keeps_native_sse_bytes_and_does_not_replay_404() {
             chunks: wire.as_bytes().chunks(7).map(Bytes::copy_from_slice).collect(),
         }).await;
         configure_filter(&mut state, json!({"mode":"rotate","rotate_every":88}));
+        let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+        Arc::get_mut(&mut slot.config).unwrap().max_retry = 2;
         let source = format!(r#"{{"input":"synthetic","prompt_cache_key":"scope","stream":{streaming}}}"#);
         let response = build_router(state).oneshot(request("/v1/responses", &source)).await.unwrap();
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(axum::body::to_bytes(response.into_body(), 16384).await.unwrap(), wire);
-        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // A pre-commit 404 can consume the retry budget. A successful stream
+        // must never be replayed, and retries must reuse the same filtered body.
+        let records = captured.lock().unwrap();
+        let retry = status == 404 && cfg!(feature = "retry-400");
+        assert_eq!(records.len(), if retry { 2 } else { 1 });
+        let payload: Value = serde_json::from_slice(&records[0].body).unwrap();
+        let key = payload["prompt_cache_key"].as_str().unwrap();
+        assert!(!key.is_empty() && key != "scope");
+        if retry {
+            assert_eq!(records[0].path, records[1].path);
+            assert_eq!(records[0].body, records[1].body);
+        }
     }
 }
