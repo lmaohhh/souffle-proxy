@@ -139,6 +139,7 @@ Start with the minimal preset, then add only what your client and upstream need:
 - `http3`: use QUIC only with an HTTPS upstream that supports HTTP/3 and a network that permits UDP.
 - `zstd`: compress outbound uploads only if the upstream accepts Zstandard request bodies. Small, non-shrinking, or failed encodes stay raw.
 - `souffle_pout` / `degen_repeat`: chat-only compatibility folding and verbatim repetition protection.
+- `souffle_stubborn`: set to `true` for a flaky provider to replace the attempt limit with [30 minutes of scheduled backoff per request](CONFIGURATION.md#launch-and-retry-choices). Off by default. This is not a wall-clock timeout.
 - `session_filter`: deliberate metadata stripping or request-counted identity rotation—not a generic performance switch or a promise to bypass provider limits.
 - `souffle-codex`: maximal Responses history folding, coordinated session aliases, and bounded local Codex recovery. Do not combine it with `session_filter` in the same preset.
 
@@ -210,6 +211,7 @@ precedence, migration or automatic disabling.
   scopes. RAM-only fold/alias caches disappear on restart.
 - **One allowance per Create.** `SOUFFLE_MAX_RETRY` defaults to 15 total physical
   submissions including the initial send; positive values above 15 are honored.
+  With `souffle_stubborn: true`, each admitted wait after a submission permits one more send instead.
   At most five reactive rotations fit inside that same allowance. Local jittered
   waits ignore `Retry-After`. Charged HTTP transport/header-timeout retries before
   downstream commitment can repeat billed/upstream work; this is not exactly-once

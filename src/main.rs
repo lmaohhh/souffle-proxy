@@ -8,7 +8,7 @@
 //!   - reasoning_content pass-through (upstream returns it natively)
 //!   - Empty response peek guard (catches 0-token stop responses)
 //!   - Degenerate-output guard (mid-stream & buffered verbatim repetition loop detector)
-//!   - Exponential backoff with jitter (1s → 2s → 4s → 8s → 16s)
+//!   - Exponential backoff with jitter; optional per-request scheduled-sleep budget
 //!   - HTTP/2 stream reset & protocol error handling
 //!   - Random request-ID correlation logging & runtime statistics (/stats)
 //!   - Concurrency semaphore & graceful shutdown
@@ -192,6 +192,8 @@ struct Preset {
     /// Opt-in verbatim repetition-loop guard (glued/spaced word or short-phrase
     /// runaways across reasoning_content and content). Absent or false = off.
     degen_repeat: bool,
+    /// Use a per-request sleep budget instead of the launch-time attempt count.
+    souffle_stubborn: bool,
     /// Opt-in fixed level-10 Zstandard request compression (`zstd` in config.json).
     /// Absent/false leaves outbound bodies raw; SOUFFLE_ZSTD=0/1 can override.
     zstd: Option<bool>,
@@ -345,6 +347,11 @@ impl Preset {
             }
             None => false,
         };
+        let souffle_stubborn = match obj.get("souffle_stubborn") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("preset '{name}' field 'souffle_stubborn' must be a boolean")),
+            None => false,
+        };
         if obj.contains_key("brotli") {
             return Err(format!("preset '{name}' uses legacy field 'brotli'; migrate it to 'zstd' (and SOUFFLE_BROTLI to SOUFFLE_ZSTD)"));
         }
@@ -404,6 +411,7 @@ impl Preset {
             prepend_messages,
             prepend_raw,
             degen_repeat,
+            souffle_stubborn,
             zstd,
             http3,
             souffle_pout,
@@ -550,6 +558,7 @@ struct Config {
     /// for the next request.
     keepalive_expiry: Duration,
     max_retry: usize,
+    souffle_stubborn: bool,
     /// Opt-in verbatim repetition-loop guard (glued/spaced word or short-phrase
     /// runaways across reasoning_content and content). Preset opt-in only.
     degen_repeat: bool,
@@ -629,6 +638,17 @@ fn resolve_zstd_enabled(preset: Option<bool>, value: Option<&str>) -> bool {
 }
 
 impl Config {
+    fn retry_limit(&self) -> Option<usize> {
+        (!self.souffle_stubborn).then_some(self.max_retry)
+    }
+
+    fn retry_label(&self) -> String {
+        match self.retry_limit() {
+            Some(n) => format!("{n} attempts (exp backoff base 1.0s)"),
+            None => "souffle_stubborn (1800s backoff, 0.35s to 3.85s, -50%/+15%)".into(),
+        }
+    }
+
     /// Build the runtime config from a resolved preset. Host/port/timeouts stay
     /// env-tunable; model/inject/upstream/key come from the preset. Exits fatally
     /// if the preset's key_env secret cannot be resolved.
@@ -726,6 +746,7 @@ impl Config {
             read_timeout,
             keepalive_expiry,
             max_retry,
+            souffle_stubborn: preset.souffle_stubborn,
             max_body_bytes,
             zstd_enabled,
             zstd_min_bytes,
@@ -3513,8 +3534,8 @@ struct OutboundBody {
     is_zstd: bool,
 }
 
-fn can_patch_model_on_retry(native: bool, model_count: usize, max_retry: usize) -> bool {
-    !native && model_count > 1 && max_retry > 1
+fn can_patch_model_on_retry(native: bool, model_count: usize, limit: Option<usize>) -> bool {
+    !native && model_count > 1 && limit.is_none_or(|n| n > 1)
 }
 
 fn release_uncompressed_replay(replay: &mut Option<Bytes>, is_zstd: bool, model_patch_possible: bool) {
@@ -3626,11 +3647,12 @@ async fn dispatch_upstream(
     // The serialized template and recorded span replace the RawValue map for
     // retry fallback; release the map and any spliced RawValue immediately.
     drop(payload);
-    let max_retry = preset.config.max_retry;
+    let limit = preset.config.retry_limit();
+    let mut backoff = retry_wait::Budget::new(limit);
     let model_patch_possible = can_patch_model_on_retry(
         options.operation.native(),
         preset.config.models.len(),
-        max_retry,
+        limit,
     );
     if model_patch_possible && model_span.is_none() {
         state.stats.error_count.fetch_add(1, Ordering::Relaxed);
@@ -3660,7 +3682,7 @@ async fn dispatch_upstream(
     // Native Responses retries explicit HTTP statuses, plus a stream create
     // response.failed only before its first generated delta. Transport failures
     // after dispatch remain ambiguous and are not replayed on this path.
-    while attempt < max_retry {
+    loop {
         let t_dispatch = Instant::now();
         if attempt > 0 && model_patch_possible {
             let next_idx =
@@ -3702,9 +3724,8 @@ async fn dispatch_upstream(
             }
             log(
                 &format!(
-                    "Retrying attempt {}/{} with alternative model: {} (preset '{}', model {}/{})",
-                    attempt + 1,
-                    preset.config.max_retry,
+                    "Retrying attempt {} with alternative model: {} (preset '{}', model {}/{})",
+                    backoff.progress(attempt + 1),
                     next_model,
                     preset.config.preset_name,
                     next_idx + 1,
@@ -3716,9 +3737,8 @@ async fn dispatch_upstream(
             // Normal verbosity: attempt 1 is silent; retries stay visible.
             log(
                 &format!(
-                    "Dispatching attempt {}/{} ({}). Waiting for response headers...",
-                    attempt + 1,
-                    preset.config.max_retry,
+                    "Dispatching attempt {} ({}). Waiting for response headers...",
+                    backoff.progress(attempt + 1),
                     preset.client.transport_name()
                 ),
                 Some(&req_id),
@@ -3824,27 +3844,27 @@ async fn dispatch_upstream(
                     let status = response.status.as_u16();
                     let content_length_hint = response_content_length_hint(&response.headers);
                     if options.operation == responses::Operation::Create
-                        && attempt < max_retry - 1
+                        && limit.is_none_or(|n| attempt < n.saturating_sub(1))
                         && loop_retries < responses::upstream_loop::MAX_RETRIES
                         && responses::upstream_loop::eligible(response.status, &response.headers)
                     {
                         let body = responses::read_error_body(
                             response.body.with_content_length_hint(content_length_hint),
                         ).await;
-                        if !body.as_deref().is_some_and(|bytes| {
+                        let matched = body.as_deref().is_some_and(|bytes| {
                             responses::upstream_loop::matches_body(&response.headers, bytes)
-                        }) {
+                        });
+                        let Some(delay) = backoff.schedule_if(matched, attempt) else {
                             return responses::forward_error(&state, response.status, &response.headers, body);
-                        }
+                        };
                         loop_retries += 1;
-                        let delay = retry_delay(attempt);
-                        log(&format!("Native Responses HTTP 400 upstream loop; retry {}/{} in {:.1}s",
-                            attempt + 2, max_retry, delay.as_secs_f64()), Some(&req_id));
+                        log(&format!("Native Responses HTTP 400 upstream loop; retry {} in {:.1}s",
+                            backoff.progress(attempt + 2), delay.as_secs_f64()), Some(&req_id));
                         retry_wait::sleep(delay).await;
                         attempt += 1;
                         continue;
                     }
-                    if is_retryable_native_upstream_status(status) && attempt < max_retry - 1 {
+                    if let Some(delay) = backoff.schedule_if(is_retryable_native_upstream_status(status), attempt) {
                         let err_preview = match tokio::time::timeout(
                             ERROR_BODY_TIMEOUT,
                             response
@@ -3864,12 +3884,10 @@ async fn dispatch_upstream(
                             &format!("Native Responses upstream HTTP {}: {}", status, err_preview),
                             Some(&req_id),
                         );
-                        let delay = retry_delay(attempt);
                         log(
                             &format!(
-                                "Auto-retry native Responses attempt {}/{} in {:.1}s...",
-                                attempt + 2,
-                                max_retry,
+                                "Auto-retry native Responses attempt {} in {:.1}s...",
+                                backoff.progress(attempt + 2),
                                 delay.as_secs_f64()
                             ),
                             Some(&req_id),
@@ -3897,22 +3915,21 @@ async fn dispatch_upstream(
                         )
                         .await;
                         match preflight {
-                            responses::PreflightResult::ResponseFailedBeforeDelta
-                                if attempt < max_retry - 1 =>
-                            {
-                                let delay = retry_delay(attempt);
-                                log(
-                                    &format!(
-                                        "Native Responses response.failed before first generated delta; auto-retry attempt {}/{} in {:.1}s...",
-                                        attempt + 2,
-                                        max_retry,
-                                        delay.as_secs_f64()
-                                    ),
-                                    Some(&req_id),
-                                );
-                                retry_wait::sleep(delay).await;
-                                attempt += 1;
-                                continue;
+                            responses::PreflightResult::ResponseFailedBeforeDelta => {
+                                if let Some(delay) = backoff.schedule(attempt, 1) {
+                                    drop(response);
+                                    log(
+                                        &format!(
+                                            "Native Responses response.failed before first generated delta; auto-retry attempt {} in {:.1}s...",
+                                            backoff.progress(attempt + 2),
+                                            delay.as_secs_f64()
+                                        ),
+                                        Some(&req_id),
+                                    );
+                                    retry_wait::sleep(delay).await;
+                                    attempt += 1;
+                                    continue;
+                                }
                             }
                             responses::PreflightResult::PrefixLimit => {
                                 log(
@@ -3985,7 +4002,7 @@ async fn dispatch_upstream(
                 // Retryable upstream statuses. Matches the Python shim's set:
                 // 429/500-504/524 plus 522 (CF could not reach the origin) and
                 // 529 (origin overloaded) -- both are transient, not client errors.
-                if is_retryable_upstream_status(status_u16) && attempt < max_retry - 1 {
+                if let Some(delay) = backoff.schedule_if(is_retryable_upstream_status(status_u16), attempt) {
                     let err_preview = match tokio::time::timeout(
                         ERROR_BODY_TIMEOUT,
                         upstream_resp
@@ -4005,7 +4022,6 @@ async fn dispatch_upstream(
                         &format!("Upstream HTTP {}: {}", status_u16, err_preview),
                         Some(&req_id),
                     );
-                    let delay = retry_delay(attempt);
                     log(
                         &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                         Some(&req_id),
@@ -4113,9 +4129,8 @@ async fn dispatch_upstream(
                                         Some(&req_id),
                                     );
                                     preset.client.invalidate_stream_if_same(conn_id).await;
-                                    if attempt < max_retry - 1 {
+                                    if let Some(delay) = backoff.schedule(attempt, 1) {
                                         drop(stream);
-                                        let delay = retry_delay(attempt);
                                         log(
                                             &format!(
                                                 "Auto-retry in {:.1}s...",
@@ -4162,9 +4177,8 @@ async fn dispatch_upstream(
                                     } else {
                                         preset.client.invalidate_if_same(conn_id).await;
                                     }
-                                    if attempt < max_retry - 1 {
+                                    if let Some(delay) = backoff.schedule(attempt, 2) {
                                         drop(stream);
-                                        let delay = retry_delay(attempt) * 2;
                                         log(
                                             &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                             Some(&req_id),
@@ -4232,9 +4246,8 @@ async fn dispatch_upstream(
                                     } else {
                                         preset.client.invalidate_if_same(conn_id).await;
                                     }
-                                    if attempt < max_retry - 1 {
+                                    if let Some(delay) = backoff.schedule(attempt, 1) {
                                         drop(stream);
-                                        let delay = retry_delay(attempt);
                                         log(
                                             &format!(
                                                 "Auto-retry in {:.1}s...",
@@ -4264,9 +4277,8 @@ async fn dispatch_upstream(
                                 ),
                                 Some(&req_id),
                             );
-                            if attempt < max_retry - 1 {
+                            if let Some(delay) = backoff.schedule(attempt, 1) {
                                 drop(stream);
-                                let delay = retry_delay(attempt);
                                 log(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
@@ -4298,9 +4310,8 @@ async fn dispatch_upstream(
                     }
 
                     if is_empty {
-                        if attempt < max_retry - 1 {
+                        if let Some(delay) = backoff.schedule(attempt, 1) {
                             drop(stream);
-                            let delay = retry_delay(attempt);
                             log(
                                 &format!("Empty stream retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
@@ -4340,9 +4351,8 @@ async fn dispatch_upstream(
                                 ),
                                 Some(&req_id),
                             );
-                            if attempt < max_retry - 1 {
+                            if let Some(delay) = backoff.schedule(attempt, 1) {
                                 drop(stream);
-                                let delay = retry_delay(attempt);
                                 log(
                                     &format!(
                                         "Degenerate-output retry in {:.1}s...",
@@ -4414,8 +4424,7 @@ async fn dispatch_upstream(
                                 preset.client.invalidate_if_same(conn_id).await;
                             }
                             log(&format!("Upstream body read error: {}", e), Some(&req_id));
-                            if attempt < max_retry - 1 {
-                                let delay = retry_delay(attempt);
+                            if let Some(delay) = backoff.schedule(attempt, 1) {
                                 log(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
@@ -4438,8 +4447,7 @@ async fn dispatch_upstream(
                                 ),
                                 Some(&req_id),
                             );
-                            if attempt < max_retry - 1 {
-                                let delay = retry_delay(attempt);
+                            if let Some(delay) = backoff.schedule(attempt, 1) {
                                 log(
                                     &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                     Some(&req_id),
@@ -4488,8 +4496,7 @@ async fn dispatch_upstream(
                             "Degenerate repetition loop detected in buffered response. Treating as retryable failure.",
                             Some(&req_id),
                         );
-                        if attempt < max_retry - 1 {
-                            let delay = retry_delay(attempt);
+                        if let Some(delay) = backoff.schedule(attempt, 1) {
                             log(
                                 &format!(
                                     "Degenerate-output retry in {:.1}s...",
@@ -4566,8 +4573,7 @@ async fn dispatch_upstream(
                         if let Some(cid) = failed_conn_id {
                             preset.client.invalidate_stream_if_same(cid).await;
                         }
-                        if attempt < max_retry - 1 {
-                            let delay = retry_delay(attempt);
+                        if let Some(delay) = backoff.schedule(attempt, 1) {
                             log(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
@@ -4612,8 +4618,7 @@ async fn dispatch_upstream(
                                 preset.client.invalidate_if_same(cid).await;
                             }
                         }
-                        if attempt < max_retry - 1 {
-                            let delay = retry_delay(attempt) * 2;
+                        if let Some(delay) = backoff.schedule(attempt, 2) {
                             log(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
@@ -4677,8 +4682,7 @@ async fn dispatch_upstream(
                                 preset.client.invalidate_if_same(cid).await;
                             }
                         }
-                        if attempt < max_retry - 1 {
-                            let delay = retry_delay(attempt);
+                        if let Some(delay) = backoff.schedule(attempt, 1) {
                             log(
                                 &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                                 Some(&req_id),
@@ -4707,8 +4711,7 @@ async fn dispatch_upstream(
                 // dropped only this attempt/stream; the healthy pool and any replacement
                 // connection must survive for siblings and the bounded retry.
                 preset.client.invalidate_response_header_timeout().await;
-                if attempt < max_retry - 1 {
-                    let delay = retry_delay(attempt);
+                if let Some(delay) = backoff.schedule(attempt, 1) {
                     log(
                         &format!("Auto-retry in {:.1}s...", delay.as_secs_f64()),
                         Some(&req_id),
@@ -4725,9 +4728,6 @@ async fn dispatch_upstream(
             }
         }
     }
-
-    state.stats.error_count.fetch_add(1, Ordering::Relaxed);
-    make_error_response(StatusCode::BAD_GATEWAY, "All upstream attempts exhausted")
 }
 
 /// Drops with the response body.  When the generator completes normally the
@@ -5677,6 +5677,7 @@ fn questionnaire() -> Preset {
         prepend_messages: Vec::new(),
         prepend_raw: None,
         degen_repeat: false,
+        souffle_stubborn: false,
         zstd: None,
         http3: None,
         souffle_pout: false,
@@ -5785,6 +5786,7 @@ fn write_preset_to_config_using(preset: &Preset, path: &std::path::Path, publish
         if let Some(http3) = preset.http3 { updates.insert("http3".into(), http3.to_string()); }
         if preset.souffle_pout { updates.insert("souffle_pout".into(), "true".into()); }
         if preset.degen_repeat { updates.insert("degen_repeat".into(), "true".into()); }
+        if preset.souffle_stubborn { updates.insert("souffle_stubborn".into(), "true".into()); }
         if preset.codex.enabled { updates.insert("souffle-codex".into(), "true".into()); }
         if let Some(keep) = preset.codex.keep_turns { updates.insert("souffle-codex-keep-turns".into(), keep.to_string()); }
         if preset.codex.rotate_after != 0 { updates.insert("souffle-codex-rotate-after".into(), preset.codex.rotate_after.to_string()); }
@@ -6138,7 +6140,7 @@ async fn main() {
         for (slot_idx, cfg) in slot_configs.iter().enumerate() {
             log(
                 &format!(
-                    "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
+                    "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | retry: {}",
                     slot_idx + 1,
                     if slot_idx == 0 { "deepseek-souffle" } else { "deepseek-sol" },
                     cfg.preset_name,
@@ -6155,7 +6157,8 @@ async fn main() {
                     if cfg.degen_repeat { "ON" } else { "OFF" },
                     cfg.session_filter.startup_label(),
                     cfg.codex.startup_label(),
-                    bypass_note(cfg)
+                    bypass_note(cfg),
+                    cfg.retry_label()
                 ),
                 None,
             );
@@ -6186,7 +6189,7 @@ async fn main() {
             None,
         );
     } else {
-        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{}",
+        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | retry: {}",
             cfg0.preset_name,
             cfg0.api_mode.as_str(),
             if cfg0.models.len() > 1 {
@@ -6201,7 +6204,8 @@ async fn main() {
             if cfg0.degen_repeat { "ON" } else { "OFF" },
             cfg0.session_filter.startup_label(),
             cfg0.codex.startup_label(),
-            bypass_note(cfg0)), None);
+            bypass_note(cfg0),
+            cfg0.retry_label()), None);
         log(
             &format!(
                 "Listening on http://{}:{}/v1 → upstream {} | {} | engine: {}",
@@ -6224,11 +6228,10 @@ async fn main() {
     }
     log(
         &format!(
-            "Limits: concurrency={} connect={:.1}s read={:.1}s retry={} (exp backoff base 1.0s)",
+            "Limits: concurrency={} connect={:.1}s read={:.1}s",
             cfg0.max_concurrency,
             cfg0.connect_timeout.as_secs_f64(),
-            cfg0.read_timeout.as_secs_f64(),
-            cfg0.max_retry
+            cfg0.read_timeout.as_secs_f64()
         ),
         None,
     );
@@ -7149,6 +7152,7 @@ mod tests {
             read_timeout: Duration::from_secs(5),
             keepalive_expiry: Duration::from_secs(0),
             max_retry,
+            souffle_stubborn: false,
             degen_repeat,
             max_body_bytes: 1024 * 1024,
             zstd_enabled: false,
@@ -8622,13 +8626,13 @@ mod tests {
 
     #[test]
     fn one_attempt_multi_model_disables_patching_and_releases_zstd_replay() {
-        let one_attempt = can_patch_model_on_retry(false, 2, 1);
+        let one_attempt = can_patch_model_on_retry(false, 2, Some(1));
         assert!(!one_attempt);
         let mut replay = Some(Bytes::from_static(b"uncompressed json"));
         release_uncompressed_replay(&mut replay, true, one_attempt);
         assert!(replay.is_none());
 
-        let retryable = can_patch_model_on_retry(false, 2, 2);
+        let retryable = can_patch_model_on_retry(false, 2, Some(2));
         assert!(retryable);
         let mut retry_replay = Some(Bytes::from_static(b"uncompressed json"));
         release_uncompressed_replay(&mut retry_replay, true, retryable);
@@ -10287,6 +10291,55 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(ok, "StreamDisconnectGuard must credit prompt/completion/reasoning tokens on fast close after [DONE]");
+    }
+
+    #[test]
+    fn souffle_stubborn_rejects_invalid_and_duplicate_preset_fields() {
+        for field in [
+            r#""souffle_stubborn":"true""#,
+            r#""souffle_stubborn":1"#,
+            r#""souffle_stubborn":null"#,
+            r#""souffle_stubborn":true,"souffle_stubborn":false"#,
+        ] {
+            let text = format!(
+                r#"{{"presets":{{"bad":{{"model":"m","upstream_bases":["https://authored.invalid"],{field}}}}}}}"#
+            );
+            let err = parse_config_text(&text).expect_err("invalid retry control was ignored");
+            assert!(err.to_string().contains("souffle_stubborn"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn souffle_stubborn_is_per_preset_and_replaces_the_chat_attempt_limit() {
+        for (setting, expected, sends) in [
+            (None, StatusCode::BAD_GATEWAY, 1),
+            (Some(false), StatusCode::BAD_GATEWAY, 1),
+            (Some(true), StatusCode::OK, 2),
+        ] {
+            let (addr, attempts, _, _) = spawn_mock_h2_server(vec![
+                MockUpstreamReply::BufferedReset,
+                MockUpstreamReply::BufferedJson(Bytes::from_static(br#"{"choices":[]}"#)),
+            ]).await;
+            let base = format!("http://{addr}/v1");
+            let mut doc = json!({"presets":{"local":{
+                "model":"test-model", "key_env":"TEST_SOUFFLE_STUBBORN",
+                "upstream_bases":[base]
+            }}});
+            if let Some(on) = setting {
+                doc["presets"]["local"]["souffle_stubborn"] = json!(on);
+            }
+            let (_, presets) = parse_config_text(&doc.to_string()).unwrap();
+            std::env::set_var("TEST_SOUFFLE_STUBBORN", "authored");
+            let mut config = Config::from_preset(&presets[0]);
+            std::env::remove_var("TEST_SOUFFLE_STUBBORN");
+            config.max_retry = 1;
+            let mut state = make_test_app_state(&base, false, 1);
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            slot.config = Arc::new(config);
+            let response = handle_chat_completions(State(state), make_chat_req(false)).await;
+            assert_eq!(response.status(), expected, "setting={setting:?}");
+            assert_eq!(attempts.load(Ordering::SeqCst), sends);
+        }
     }
 
     #[tokio::test]

@@ -239,7 +239,9 @@ pub(crate) async fn dispatch(
 ) -> Response {
     let original = Arc::new(payload.map);
     let mut discovery = DiscoveryMemo::default();
-    let mut allowance = Allowance::new(preset.config.max_retry);
+    let limit = preset.config.retry_limit();
+    let mut backoff = crate::retry_wait::Budget::new(limit);
+    let mut allowance = Allowance::new(limit.unwrap_or(1));
     let mut rotations = 0usize;
     let mut loop_retries = 0;
     let mut force: Option<Context> = None;
@@ -266,7 +268,7 @@ pub(crate) async fn dispatch(
             Ok(Ok(base)) => base,
             result => {
                 readiness_failures = readiness_failures.saturating_add(1);
-                if readiness_failures >= preset.config.max_retry {
+                let Some(delay) = backoff.schedule(readiness_failures - 1, 1) else {
                     return local_error(
                         &state,
                         StatusCode::BAD_GATEWAY,
@@ -276,8 +278,8 @@ pub(crate) async fn dispatch(
                             "Codex upstream connection unavailable"
                         },
                     );
-                }
-                wait_retry(crate::retry_delay(readiness_failures - 1)).await;
+                };
+                wait_retry(delay).await;
                 continue;
             }
         };
@@ -486,22 +488,19 @@ pub(crate) async fn dispatch(
                     // Buffered forwarding owns its own error/timeout, with original chunks restored.
                     let _ = inspected.timed_out;
                 }
-                let can_retry = allowance.remaining() > 0 && !replay_closed;
-                let rotate = can_retry
+                let rotate = !replay_closed
                     && rotations < 5
                     && matches!(kind, Some(LimitKind::Request | LimitKind::Session))
                     && context.is_some();
-                let should_retry = if rotate {
-                    force = context.take(); // Consumed once after next pure plan, never during backoff.
-                    true
-                } else {
-                    can_retry
-                        && kind.is_none()
-                        && !permanent
-                        && ((loop_error && loop_retries < upstream_loop::MAX_RETRIES)
-                            || crate::is_retryable_native_upstream_status(response.status.as_u16()))
-                };
-                if should_retry {
+                let retryable = !replay_closed
+                    && kind.is_none()
+                    && !permanent
+                    && ((loop_error && loop_retries < upstream_loop::MAX_RETRIES)
+                        || crate::is_retryable_native_upstream_status(response.status.as_u16()));
+                if let Some(delay) = allowance.schedule_retry(rotate || retryable, &mut backoff) {
+                    if rotate {
+                        force = context.take(); // Consumed only after the next pure plan.
+                    }
                     if loop_error {
                         loop_retries += 1;
                     }
@@ -514,13 +513,12 @@ pub(crate) async fn dispatch(
                     } else {
                         "retryable status"
                     };
-                    let delay = crate::retry_delay(allowance.used().saturating_sub(1));
                     crate::log(
                         &format!(
-                            "Upstream HTTP {}: {}; Codex retry after physical submission {}/{} ({action}); Auto-retry in {:.1}s (local backoff; Retry-After ignored)",
+                            "Upstream HTTP {}: {}; Codex retry after physical submission {} ({action}); Auto-retry in {:.1}s (local backoff; Retry-After ignored)",
                             status.as_u16(),
                             preview.as_deref().unwrap_or("<unable to read error detail>"),
-                            allowance.used(), preset.config.max_retry, delay.as_secs_f64(),
+                            backoff.progress(allowance.used()), delay.as_secs_f64(),
                         ),
                         Some(&req_id),
                     );
@@ -570,29 +568,28 @@ pub(crate) async fn dispatch(
                         }
                     }
                 }
-                if crate::is_terminal_upstream_error(&error.error)
-                    || allowance.remaining() == 0
-                    || allowance.used() == before
-                {
+                let retryable = !crate::is_terminal_upstream_error(&error.error)
+                    && allowance.used() != before;
+                let Some(delay) = allowance.schedule_retry(retryable, &mut backoff) else {
                     return local_error(
                         &state,
                         StatusCode::BAD_GATEWAY,
                         "Codex upstream transport failed before a usable response",
                     );
-                }
-                wait_retry(crate::retry_delay(allowance.used().saturating_sub(1))).await;
+                };
+                wait_retry(delay).await;
             }
             Err(_) => {
                 // A precommit timeout is potentially charged work, never an extra free send.
                 preset.client.invalidate_response_header_timeout().await;
-                if allowance.remaining() == 0 || allowance.used() == before {
+                let Some(delay) = allowance.schedule_retry(allowance.used() != before, &mut backoff) else {
                     return local_error(
                         &state,
                         StatusCode::GATEWAY_TIMEOUT,
                         "Codex upstream submission timed out",
                     );
-                }
-                wait_retry(crate::retry_delay(allowance.used().saturating_sub(1))).await;
+                };
+                wait_retry(delay).await;
             }
         }
     }

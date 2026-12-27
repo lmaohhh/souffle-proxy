@@ -146,6 +146,7 @@ const PRESET_KEYS: &[&str] = &[
     "append_messages",
     "prepend_messages",
     "degen_repeat",
+    "souffle_stubborn",
     "brotli",
     "zstd",
     "http3",

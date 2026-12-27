@@ -15,6 +15,19 @@ impl Allowance {
         Ok(())
     }
     pub(crate) fn used(&self) -> usize { self.used }
+    /// Keep the physical send fence even without a configured count: in long
+    /// mode each admitted delay authorizes exactly one more H2/H3 submission.
+    pub(crate) fn schedule_retry(
+        &mut self,
+        eligible: bool,
+        budget: &mut crate::retry_wait::Budget,
+    ) -> Option<std::time::Duration> {
+        let delay = budget.schedule_if(eligible, self.used.checked_sub(1)?)?;
+        if matches!(budget, crate::retry_wait::Budget::Long { .. }) {
+            self.limit = self.used.checked_add(1)?;
+        }
+        Some(delay)
+    }
     /// Only a positively known-unsent scoped reservation may refund. Never
     /// refund a rejected/ambiguous HEADERS handoff or a lost response.
     pub(crate) fn refund_known_unsent(&mut self) { self.used=self.used.saturating_sub(1); }
@@ -118,6 +131,28 @@ mod tests {
         }
         assert_eq!(limit_kind(&json!({"error":{"message":format!("session{}expired","😀".repeat(17))}})),Some(LimitKind::Session));
         assert_eq!(limit_kind(&json!({"error":{"message":format!("session{}expired","😀".repeat(18))}})),None);
+    }
+
+    #[test]
+    fn souffle_stubborn_one_physical_grant_per_admitted_sleep() {
+        use crate::retry_wait::Budget;
+        use std::time::Duration;
+        let mut allowance = Allowance::new(1);
+        let mut budget = Budget::new(None);
+        allowance.submitted().unwrap();
+        assert!(allowance.schedule_retry(false, &mut budget).is_none());
+        assert!(allowance.submitted().is_err());
+        let mut sum = Duration::ZERO;
+        while let Some(delay) = allowance.schedule_retry(true, &mut budget) {
+            sum += delay;
+            assert!(sum <= Duration::from_secs(1_800));
+            allowance.submitted().unwrap();
+            assert!(allowance.submitted().is_err());
+        }
+        assert!((410..=938).contains(&allowance.used()));
+        assert!(sum + Duration::from_micros(4_427_500) > Duration::from_secs(1_800));
+        assert_eq!(allowance.remaining(), 0);
+        assert!(allowance.submitted().is_err());
     }
 
     #[test]

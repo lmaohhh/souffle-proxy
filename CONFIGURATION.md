@@ -64,6 +64,7 @@ The root config contains `presets`, an object keyed by preset name, and optional
 | `prepend_messages` | Array; `[]` | Chat messages inserted before the client's conversation. |
 | `append_messages` | Array; `[]` | Chat messages inserted after a final user message; otherwise not appended. |
 | `degen_repeat` | Boolean; `false` | Chat verbatim repetition guard. No environment override. Buffered failures can retry; an already-forwarded runaway stream is aborted, not invisibly regenerated. |
+| `souffle_stubborn` | Boolean; `false` | Use a [30-minute sleep budget](#launch-and-retry-choices) instead of `SOUFFLE_MAX_RETRY` for this preset. |
 | `http3` | Boolean; `false` | Opt into upstream HTTP/3. Requires HTTPS; supports IPv4 and IPv6 upstreams. |
 | `zstd` | Boolean; `false` | Opt into fixed level-10 Zstandard uploads; no quality/level knob. Default compression threshold is 1,024 bytes; only smaller encoded bodies are used. Encoding failures fall back to raw bytes. |
 | `souffle_pout` | Boolean; `false` | Fold chat assistant reasoning into a `<think>` block in `content`. Changes the content representation; native paths bypass it. |
@@ -104,9 +105,11 @@ boundaries.
 `SOUFFLE_MAX_RETRY` is a **launch environment variable**, not a preset JSON control.
 It defaults to 15, accepts positive platform-representable integers above 15, and
 uses the existing fallback 15 for unset/zero/negative/nonnumeric/overflow input.
-For enabled Create it is one total physical-send allowance N, including the first
-send, across HTTP/transport/session causes. No free/transport/session pool extends
-N. Alias preparations are distinct from physical submissions; a committed
+By default, enabled Create shares one physical-send allowance across HTTP,
+transport and session failures, including the first send. With `souffle_stubborn`,
+each admitted wait after a submission permits one more send. Connection readiness
+waits share the same sleep budget. Neither mode grants free reconnects.
+Alias preparations are distinct from physical submissions; a committed
 preparation is not rolled back by a later local serialization/connection failure.
 No new preparation/credential/rotation may be allocated after allowance exhaustion.
 The subsidiary fold/keep/rotate controls are validated even when the switch is off.
@@ -144,14 +147,14 @@ Supported seed precedence: `session_id`, `x-session-id`, `session-id`,
 <=4096. No seed means no anonymous bucket. Effective selected auth/model/base scopes
 aliases; caller credentials do not own them. Equal supported carriers coordinate;
 independent cache routing is unchanged. Retry preparations and physical sends are
-distinct. Five reactive rotations are a **sublimit inside N**, not five extra sends.
-Every authorized retry waits locally with 1/2/4/8/16-second centers and ±25% jitter;
-the base is capped **before** jitter, not a strict final 16-second maximum.
+distinct. Five reactive rotations are a **sublimit**, not five extra sends.
+The default policy uses 1/2/4/8/16-second centers and ±25% jitter. Both policies
+cap the center **before** jitter, not the final delay.
 `Retry-After` does not schedule retries (it may still be forwarded in a final
 response). There is no automatic compact endpoint/trigger/Chat summary.
 
 For enabled Create, charged transport failures and response-header timeouts may
-be retried **before downstream commitment**, within N and local waits. Such
+be retried **before downstream commitment**, within the selected retry budget. Such
 ambiguous POST retries can repeat billed or upstream work; the allowance is not
 exactly-once delivery. This differs from app-server recovery: an uncertain
 `thread/start` or `turn/start` stays reserved and is never automatically resent.
@@ -291,7 +294,7 @@ Set these in the shell, service, or launcher environment that starts the proxy. 
 | `SOUFFLE_MAX_CONCURRENCY` | `40`; positive integer | Bound in-flight upstream work; more is not automatically faster. |
 | `SOUFFLE_CONNECT_TIMEOUT` | `30.0` seconds | Adjust connection establishment allowance. |
 | `SOUFFLE_READ_TIMEOUT` | `600.0` seconds | Bound upstream response/individual body waits. This is not a total generation or TTFT deadline. |
-| `SOUFFLE_MAX_RETRY` | `15`; positive platform-representable integer | Total attempts including first; >15 supported, invalid/zero falls back to 15. Enabled Create counts physical submissions inside one allowance, without ordinary/chat free reconnects. |
+| `SOUFFLE_MAX_RETRY` | `15`; positive platform-representable integer | Ignored for presets with `souffle_stubborn: true`. Otherwise total attempts including first; >15 supported, invalid/zero falls back to 15. Enabled Create counts physical submissions inside one allowance, without ordinary/chat free reconnects. |
 | `SOUFFLE_MAX_BODY_BYTES` | `67108864` (64 MiB) | Bound request bodies; raise only for a real payload need. |
 | `SOUFFLE_KEEPALIVE_EXPIRY` | `60.0` seconds; `0` disables | Set the HTTP/2 PING keepalive interval, despite the variable's name. Not the HTTP/3 idle-timeout knob. |
 | `SOUFFLE_HTTP3` | Unset: preset; `1`/`true` on, `0`/`false` off | Force transport across presets, typically for comparison/troubleshooting. |
@@ -338,18 +341,33 @@ Protected names are `host`, `authorization`, `proxy-authorization`, `proxy-authe
 
 The executable accepts `--headless` and `--preset NAME` (also `--preset=NAME`). Repeat `--preset` up to twice. Unknown flags are ignored; there is no `--help` or `--version` contract. Check spelling and the startup summary.
 
+**For an unreliable provider**, set `"souffle_stubborn": true` in that preset,
+next to `model`, not inside `inject`. The other slot can keep its default policy.
+Each request starts with an immediate send and its own **1,800 seconds of backoff**
+instead of an attempt limit. The nominal waits are 0.35, 0.70, 1.40, 2.80, then
+3.85 seconds repeatedly. Each wait gets independent uniform jitter from −50% to
++15% **after** the nominal cap, so ordinary capped waits range from 1.925 to
+4.4275 seconds. Transport overloads that already double the wait still do so.
+
+The proxy counts the exact scheduled delay, including jitter and any doubling.
+A total of exactly 1,800 seconds is allowed. If the next delay would go over,
+the proxy stops without shortening it or sending another request. This is **not
+a wall-clock deadline**: upstream work and timeouts add time. Existing status,
+replay and special-case limits still apply. A persistent failure can cause hundreds
+of requests, so enable this only where the traffic and billing risk are acceptable.
+
 | Situation | Choice / boundary |
 |---|---|
 | Interactive setup | Run with no flags in a terminal for menu/first-run setup. |
 | Unattended use | Always pass `--headless --preset NAME`; `default` does not excuse a missing headless preset. |
 | Two chat presets | Pass two names; local `deepseek-sol` selects slot 2, other IDs slot 1. |
-| Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the configured attempt budget and exponential backoff with jitter. |
+| Retryable HTTP failures | 429, 500–504, 522, 524, 529 use the selected retry budget and exponential backoff with jitter. |
 | Chat HTTP 400/401 from a flaky relay | `cargo build --release --locked --features retry-400` is an explicit compile-time opt-in. Default builds do not retry Chat 400/401s. |
-| Native API HTTP 403 | The same `retry-400` feature opts into status-only 403 retries under the configured attempt budget/backoff. Each retry logs the upstream status and a bounded error-body preview with its request ID. Default builds forward 403 without retry; native HTTP 400 remains governed by its separate exact-response rule. |
-| Responses Create HTTP 400 | With or without `souffle-codex`, an exact upstream-loop diagnostic can retry at most twice **inside** `SOUFFLE_MAX_RETRY`, with normal backoff. The Chat flag has no effect. See below. |
+| Native API HTTP 403 | The same `retry-400` feature opts into status-only 403 retries under the selected retry policy. Each retry logs the upstream status and a bounded error-body preview with its request ID. Default builds forward 403 without retry; native HTTP 400 remains governed by its separate exact-response rule. |
+| Responses Create HTTP 400 | With or without `souffle-codex`, an exact upstream-loop diagnostic can retry at most twice **inside** the selected retry budget. The Chat flag has no effect. See below. |
 | Other native HTTP 400 | Terminal, including `This conversation has reached 100 model turns.` Existing Codex Create recovery for selected structured session/request-limit errors is separate. Compact, input tokens and Messages do not use the loop exception. |
 | Responses SSE `response.failed` before output | Ordinary/classic native path can retry while holding its bounded 32 KiB prefix; body/model/classic reservation stay stable and configured keys advance. Codex-mode recovery instead uses its shared physical-send allowance and source-compatible per-attempt alias preparation; see the [mode configuration](#souffle-codex) above. |
-| Ambiguous native transport failure/timeout | Ordinary/classic native paths do not replay. Enabled Codex Create may retry charged precommit HTTP failures inside N, with duplicate-work risk; uncertain recovery RPCs never resend. |
+| Ambiguous native transport failure/timeout | Ordinary/classic native paths do not replay. Enabled Codex Create may retry charged precommit HTTP failures within the selected retry budget, with duplicate-work risk; uncertain recovery RPCs never resend. |
 | Downstream native head/output already committed | No automatic replay, including a committed head with zero body. The client decides whether another generation is appropriate. |
 | Chat stream fails after output | The transfer breaks rather than silently succeeding; the client owns recovery. Selected pre-output resets have a separate capped eight-reconnect budget. |
 

@@ -231,6 +231,34 @@ async fn budgets(http3: bool, codex: bool) {
 }
 
 #[tokio::test]
+async fn souffle_stubborn_replaces_attempt_count_but_not_loop_cap_h2_h3() {
+    for codex in [false, true] {
+        for http3 in [false, true] {
+            let busy = Reply {
+                status: 429,
+                headers: vec![],
+                chunks: vec![Bytes::from_static(b"busy")],
+            };
+            let bad = bad_request("text/plain", DIAGNOSTIC);
+            let replies = vec![busy, bad.clone(), bad.clone(), bad, ok_reply()];
+            let (mut state, captured, _peer) = fixture(http3, codex, replies, 1).await;
+            let slot = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().slots[0]).unwrap();
+            Arc::get_mut(&mut slot.config).unwrap().souffle_stubborn = true;
+            let response = crate::codex::runtime::fast_test_retries(
+                build_router(state.clone()).oneshot(request("/v1/responses", INPUT)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "codex={codex} h3={http3}");
+            assert_eq!(response.headers()["x-request-id"], "loop-final");
+            assert_eq!(axum::body::to_bytes(response.into_body(), 1024).await.unwrap(), DIAGNOSTIC);
+            assert_eq!(captured.lock().unwrap().len(), 4, "codex={codex} h3={http3}");
+            assert_eq!(state.slots[0].key_index.load(Ordering::Relaxed), 4);
+        }
+    }
+}
+
+#[tokio::test]
 async fn exhaustion_and_shared_allowance_h2_h3() {
     tokio::join!(
         budgets(false, false),
