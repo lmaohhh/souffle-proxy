@@ -70,6 +70,7 @@ The root config contains `presets`, an object keyed by preset name, and optional
 | `souffle_pout` | Boolean; `false` | Fold chat assistant reasoning into a `<think>` block in `content`. Changes the content representation; native paths bypass it. |
 | `extra_headers` | Object of string values; `{}` | Case-insensitive replacement of allowed outbound headers after built-in/native headers. Session filtering runs afterward. |
 | `session_filter` | `false`, `true`, or mode object; off | Strip/rotate blacklisted metadata. See the interaction warnings below. |
+| `souffle_session_isolation` | Boolean; `false` | Native Responses Create: content-disambiguated affinity and one exact history-guard re-key. See [scope and bypasses](#responses-session-isolation). |
 
 Unrelated unknown fields can still be ignored and preserved, so an arbitrary JSON
 key is not proof a setting took effect. Recognized preset fields and routing
@@ -79,6 +80,95 @@ misspellings, misplaced controls and case-colliding extra headers fail validatio
 this is a shared config-admission tightening, not a silent old-config migration.
 Unrelated opaque values/bytes are preserved by the writer; invalid input is never
 repaired. Check source and startup diagnostics for any other option.
+
+## Responses session isolation
+
+`souffle_session_isolation` is a strict per-preset boolean, default `false`.
+Enable it only on a native Responses preset. It does **not** require Codex,
+classic `session_filter`, a local Codex installation, or history folding.
+For example, this saved-config fragment is parser-tested (merge it into the
+chosen preset; it is not a launch-time override):
+
+```json
+{
+  "presets": {
+    "responses-example": {
+      "api_mode": "responses",
+      "model": "provider-model",
+      "key_env": "PROVIDER_KEY",
+      "upstream_bases": ["https://provider.example/v1"],
+      "souffle_session_isolation": true,
+      "souffle-codex": false,
+      "session_filter": false,
+      "inject": {}
+    }
+  }
+}
+```
+
+This is a compatibility **workaround**, not a recovered provider algorithm or a
+promise of production availability. Create requests get a versioned SHA-256
+identity from original ingress identity **and the complete first-user content**.
+JSON whitespace, object-key order and Unicode-escape spelling do not change its
+semantic digest. Later turns do not participate. A changed first-user compaction
+summary deliberately starts a cold cache. Effective API/slot/preset, upstream,
+model and selected authentication/organization/project are separate namespaces;
+only fingerprints, never credentials or history, are retained in session state.
+
+Ingress precedence: `session_id`, `x-session-id`, `session-id`,
+`x-codex-session-id`, `x-session-affinity` headers; body `session_id`,
+`conversation_id`, then `prompt_cache_key`; otherwise a namespaced first-user
+identity. Every supported request still includes the first-user digest, even
+with an explicit shared session header. Outbound `prompt_cache_key`, present body
+`session_id`/`conversation_id`, and those recognized headers coordinate to one
+`sp-si-v1-...` identity. A `session_id` header is introduced. Arbitrary metadata,
+including `x-client-request-id`, is not repurposed.
+
+Only a complete, bounded HTTP **400 JSON** structured error with code
+`session_turn_limit_exceeded` **and the exact observed history-regression /
+sliding-window diagnostic** authorizes the one re-key recovery. The existing SSE
+inspector also accepts equivalent direct `error` and nested `response.failed`
+envelopes at HTTP 400 or successful status, before output and at clean error-only
+EOF. Unknown/malformed/truncated/oversize envelopes, mixed diagnostics,
+substantive text/reasoning/tool output and ambiguous transport failures never
+allow this feature's replay. Numeric 100/105-turn caps and the code alone do not
+qualify. Ordinary transient-status policy and the separate narrow upstream-loop
+exception keep their existing shared-budget boundaries.
+
+The single retry pins the selected upstream, credential and model; it patches
+only affinity bytes in the already serialized request. History, instructions,
+tools, call IDs, encrypted reasoning and settings are not rewritten by isolation.
+It consumes the existing physical-send/backoff allowance, including rejected
+400 submissions. `SOUFFLE_MAX_RETRY=1` allows no retry. Stubborn mode does not
+create another guard allowance. A second rejection is forwarded intact. Concurrent
+failures of one generation join the already advanced generation instead of
+rotating it again; no state lock crosses network I/O.
+
+Only rotated generations occupy the RAM table: at most **2,048 entries**, with
+**24-hour idle expiry**. There is no disk state or background session task. Eviction
+or restart restores the deterministic base and may cost another bounded recovery.
+Identical first-user content under identical shared client IDs cannot be
+disambiguated by this heuristic. One re-key may still fail; the error is returned,
+not hidden behind provider/key/model fallback or invented history.
+
+No meaningful first-user content, unsupported media/controls, duplicate transform
+controls, malformed affinity carriers, stored `previous_response_id`/`conversation`
+continuations and item references do not acquire an isolation identity. Existing
+native admission/rejection wins. Supported content anchors are nonblank strings
+(including string-form `input`) or nonempty standard input-text/image/file/audio
+content-part arrays. Affinity query parameters are deliberately outside this
+header/body grammar and bypass isolation, including percent-encoded names. Compact,
+InputTokens, Chat and Messages retain their existing behavior; true is invalid on
+non-Responses presets. Missing/false branches out before hashing or state lookup.
+
+If `souffle-codex` is also explicitly enabled, its existing history folding runs
+**once** before submission. Isolation then owns the final alias and precommit
+recovery: no second legacy alias rotation/recovery loop, proactive rotate-after,
+or transport replay is layered over it. Retry history is the exact prepared
+history, not a new fold. Keep Codex false when byte-exact original history is the
+goal. Classic filtering, when explicitly selected without Codex, runs before the
+final isolation alias; keeping it false is the straightforward configuration.
+No live configuration or serving executable is changed by building this option.
 
 ## souffle-codex
 

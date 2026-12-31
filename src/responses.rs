@@ -74,6 +74,7 @@ pub(crate) struct RequestOptions {
     pub(crate) operation: Operation,
     query: Option<String>,
     pub(crate) headers: HeaderMap,
+    pub(crate) isolation: Option<crate::session_isolation::Anchor>,
 }
 
 impl RequestOptions {
@@ -121,8 +122,11 @@ impl RequestOptions {
             operation,
             query: request.uri().query().map(str::to_owned),
             headers,
+            isolation: None,
         }
     }
+
+    pub(crate) fn query_mut_ref(&self) -> Option<&str> { self.query.as_deref() }
 
     pub(crate) fn query_mut(&mut self) -> &mut Option<String> {
         &mut self.query
@@ -514,6 +518,7 @@ pub(crate) async fn raw_path(
     active_guard: ActiveRequestGuard,
     options: RequestOptions,
 ) -> Response {
+    let mut options = options;
     let raw_len = bytes.len();
     // A duplicate model can hide which slot is selected. Feature-only controls
     // are checked after routing, preserving ordinary Off-slot admission.
@@ -522,8 +527,11 @@ pub(crate) async fn raw_path(
             return local_error(&state,StatusCode::BAD_REQUEST,&message);
         }
     }
-    let map: BTreeMap<String, Box<RawValue>> = match serde_json::from_slice(&bytes) {
-        Ok(map) => map,
+    let isolation_parse = options.operation == Operation::Create && state.slots.iter().any(|slot| slot.config.souffle_session_isolation);
+    let (map, ambiguous) = match if isolation_parse {
+        crate::session_isolation::parse_ingress(&bytes)
+    } else { serde_json::from_slice(&bytes).map(|map| (map, false)) } {
+        Ok(parsed) => parsed,
         Err(e) => {
             return local_error(
                 &state,
@@ -592,6 +600,11 @@ pub(crate) async fn raw_path(
             return local_error(&state,StatusCode::BAD_REQUEST,&message);
         }
     }
+    if options.operation == Operation::Create && preset.config.souffle_session_isolation
+        && !ambiguous
+    {
+        options.isolation = crate::session_isolation::Anchor::ingress(&map, &options.headers, slot_index);
+    }
     drop(bytes);
     match preset.config.api_mode {
         ApiMode::Responses if options.operation != Operation::Messages => {}
@@ -632,6 +645,9 @@ pub(crate) async fn raw_path(
             Err(message) => return local_error(&state, StatusCode::BAD_REQUEST, &message),
         }
     };
+    if options.isolation.is_some() && !crate::session_isolation::effective_supported(&payload.map, &options, &preset) {
+        options.isolation = None;
+    }
     let permit = match state.semaphore.clone().acquire_owned().await {
         Ok(permit) => permit,
         Err(e) => return local_error(&state, StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),

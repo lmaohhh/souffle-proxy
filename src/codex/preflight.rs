@@ -36,7 +36,7 @@ fn error_preview(error: &Value) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, LoopOnly, PrefixLimit, TimedOut }
+pub(crate) enum Decision { Continue, Retry(LimitKind), ErrorOnly, LoopOnly, HistoryGuardOnly, PrefixLimit, TimedOut }
 
 #[derive(Default)]
 pub(crate) struct Inspector {
@@ -44,6 +44,7 @@ pub(crate) struct Inspector {
     scan: usize,
     decision: Option<Decision>,
     inspect_loop: bool,
+    inspect_history: bool,
     ordinary_error: Option<Decision>,
     ordinary_closed: bool,
     preview: Option<String>,
@@ -80,19 +81,21 @@ impl Inspector {
             let Some(end) = end else { break; };
             let decision = frame_decision(
                 &self.pending[consumed..end], &mut self.ordinary_closed,
-                self.inspect_loop, &mut self.preview,
+                self.inspect_loop, self.inspect_history, &mut self.preview,
             );
             consumed = end;
             self.scan = end;
             match decision {
-                Some(Decision::ErrorOnly | Decision::LoopOnly) if self.ordinary_closed => {
+                Some(Decision::ErrorOnly | Decision::LoopOnly | Decision::HistoryGuardOnly) if self.ordinary_closed => {
                     self.decision = Some(Decision::Continue);
                 }
-                Some(error @ (Decision::ErrorOnly | Decision::LoopOnly)) => {
+                Some(error @ (Decision::ErrorOnly | Decision::LoopOnly | Decision::HistoryGuardOnly)) => {
                     // Mixed diagnostics can still prove ordinary HTTP errors, but
                     // never the narrow upstream-loop exception for HTTP 400.
                     self.ordinary_error = Some(match self.ordinary_error {
-                        None | Some(Decision::LoopOnly) => error,
+                        None => error,
+                        Some(previous) if previous == error => previous,
+                        Some(Decision::LoopOnly) if !self.inspect_history => error,
                         _ => Decision::ErrorOnly,
                     });
                 }
@@ -147,7 +150,7 @@ fn ordinary_error(event: &Value, direct_error: bool) -> Option<&serde_json::Map<
 }
 
 fn frame_decision(
-    frame: &[u8], ordinary_closed: &mut bool, inspect_loop: bool, preview: &mut Option<String>,
+    frame: &[u8], ordinary_closed: &mut bool, inspect_loop: bool, inspect_history: bool, preview: &mut Option<String>,
 ) -> Option<Decision> {
     let Ok(text) = std::str::from_utf8(frame) else { return Some(Decision::Continue); };
     let mut data = String::new();
@@ -166,6 +169,9 @@ fn frame_decision(
     }
     if data.is_empty() { return None; }
     let Ok(event) = serde_json::from_str::<Value>(&data) else { return Some(Decision::Continue); };
+    if inspect_history && !crate::session_isolation::precommit_empty(&event) {
+        return Some(Decision::Continue);
+    }
     let error_event = named_event.is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("error") || name == "message");
     // In a 400, words in a channel hostname are not a session diagnostic.
     // Establish the exact error shape before the broader reactive fallback;
@@ -182,7 +188,13 @@ fn frame_decision(
         .and_then(|error| error.get("message")).and_then(Value::as_str)
         .is_some_and(crate::responses::upstream_loop::diagnostic)
     { return Some(Decision::LoopOnly); }
-    let kind = if direct_error {
+    if inspect_history && ((error_event && ordinary_error(&event, direct_error)
+        .is_some_and(crate::session_isolation::guard_fields))
+        || (event.get("type").and_then(Value::as_str) == Some("response.failed")
+            && named_event.is_none_or(|name| matches!(name, ""|"message"|"response.failed"))
+            && crate::session_isolation::guard_envelope(&event)))
+    { return Some(Decision::HistoryGuardOnly); }
+    let kind = if inspect_history { None } else if direct_error {
         limit_kind(&serde_json::json!({"error": event.get("error").unwrap_or(&event)}))
     } else { limit_kind(&event) };
     if let Some(kind) = kind { return Some(Decision::Retry(kind)); }
@@ -217,12 +229,22 @@ fn frame_decision(
 pub(crate) async fn peek_stream(
     upstream: &mut BodyStream, max_body: usize, timeout: Duration, inspect_loop: bool,
 ) -> (Decision, Option<String>) {
+    peek_mode(upstream, max_body, timeout, inspect_loop, false).await
+}
+
+pub(crate) async fn peek_isolated(upstream: &mut BodyStream, max_body: usize, timeout: Duration, inspect_loop: bool) -> (Decision, Option<String>) {
+    peek_mode(upstream, max_body, timeout, inspect_loop, true).await
+}
+
+async fn peek_mode(upstream: &mut BodyStream, max_body: usize, timeout: Duration, inspect_loop: bool, inspect_history: bool) -> (Decision, Option<String>) {
     let cap = PREFIX_CAP.min(max_body);
-    let mut inspector = Inspector::new(inspect_loop);
+    let mut inspector = Inspector { inspect_history, ..Inspector::new(inspect_loop) };
     let mut buffered: Vec<Bytes> = Vec::new();
     let mut size = 0usize;
+    let deadline = tokio::time::Instant::now() + timeout;
     let outcome = loop {
-        match tokio::time::timeout(timeout, upstream.next()).await {
+        let until = if inspect_history { deadline } else { tokio::time::Instant::now() + timeout };
+        match tokio::time::timeout_at(until, upstream.next()).await {
             Ok(Some(Ok(chunk))) => {
                 let room = cap.saturating_sub(size);
                 size = size.saturating_add(chunk.len());
@@ -310,6 +332,36 @@ pub(crate) async fn peek_buffered(upstream: &mut BodyStream, cap: usize, timeout
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolation_sse_guard_is_eof_only_and_never_post_output() {
+        let guard = serde_json::json!({"type":"error","error":{"code":"session_turn_limit_exceeded","message":crate::session_isolation::GUARD_ENGLISH}});
+        let frame = format!("event: error\ndata: {guard}\n\n");
+        for split in 0..=frame.len() {
+            let mut inspector=Inspector {inspect_history:true,..Inspector::new(false)};
+            assert_eq!(inspector.feed(&frame.as_bytes()[..split],4096),None);
+            assert_eq!(inspector.feed(&frame.as_bytes()[split..],4096),None);
+            assert_eq!(inspector.finish(),Decision::HistoryGuardOnly);
+        }
+        for prefix in [
+            "data: {\"type\":\"response.created\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"content\":\"visible\"}]}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"reasoning\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
+            "event: unknown\ndata: {}\n\n",
+            "data: invalid-json\n\n",
+        ] {
+            let mut inspector=Inspector {inspect_history:true,..Inspector::new(false)};
+            assert_eq!(inspector.feed(format!("{prefix}{frame}").as_bytes(),4096),Some(Decision::Continue));
+            assert_eq!(inspector.finish(),Decision::Continue);
+        }
+        for suffix in ["data: incomplete", "data: invalid\n\n", "event: unfamiliar\ndata: {}\n\n"] {
+            let mut inspector=Inspector {inspect_history:true,..Inspector::new(false)};
+            let _=inspector.feed(format!("{frame}{suffix}").as_bytes(),4096);
+            assert_eq!(inspector.finish(),Decision::Continue);
+        }
+    }
+
     #[test]
     fn mixed_line_endings_match_source_at_every_split() {
         for ending in ["\n\n","\r\n\r\n","\n\r\n","\r\n\n"] {

@@ -120,7 +120,7 @@ fn invalid(preset: &str, key: &str, message: &str) -> ConfigError {
     ConfigError::Invalid(format!("preset '{preset}' field '{key}' {message}"))
 }
 fn feature_key(key: &str) -> bool {
-    matches!(key, SWITCH | FOLD | KEEP | ROTATE)
+    matches!(key, SWITCH | FOLD | KEEP | ROTATE | crate::session_isolation::SWITCH)
 }
 fn feature_like(key: &str) -> bool {
     let normalized: String = key
@@ -128,7 +128,7 @@ fn feature_like(key: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
         .collect();
-    normalized.starts_with("soufflecodex")
+    normalized.starts_with("soufflecodex") || normalized.starts_with("soufflesessionisolation")
 }
 
 const PRESET_KEYS: &[&str] = &[
@@ -153,6 +153,7 @@ const PRESET_KEYS: &[&str] = &[
     "souffle_pout",
     "extra_headers",
     "session_filter",
+    crate::session_isolation::SWITCH,
     SWITCH,
     FOLD,
     KEEP,
@@ -320,6 +321,7 @@ impl ConfigDocument {
             )?;
             let api = crate::responses::ApiMode::parse(obj.get("api_mode"))
                 .map_err(|message| ConfigError::Invalid(format!("{context} {message}")))?;
+            crate::session_isolation::parse_config(&name, obj, api)?;
             codex.validate(
                 &name,
                 api == crate::responses::ApiMode::Responses,

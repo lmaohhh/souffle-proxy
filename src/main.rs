@@ -24,8 +24,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(test)]
+mod allocation_probe;
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: allocation_probe::Counting = allocation_probe::Counting;
 
 use async_stream::stream;
 use axum::serve::ListenerExt;
@@ -47,6 +53,7 @@ mod process_exit;
 mod retry_wait;
 mod responses;
 mod session_filter;
+mod session_isolation;
 mod upstream;
 use upstream::{BodyStream, H2Client, H3Client, UpstreamClient, UpstreamError};
 
@@ -208,6 +215,7 @@ struct Preset {
     /// Nayumi-compatible stripping/rotation, disabled unless opted in.
     session_filter: session_filter::SessionFilterConfig,
     codex: codex::config::CodexConfig,
+    souffle_session_isolation: bool,
 }
 
 impl Preset {
@@ -380,6 +388,7 @@ impl Preset {
         let session_filter = session_filter::SessionFilterConfig::parse(name, obj.get("session_filter"))?;
         let codex = codex::config::CodexConfig::parse(name, obj).map_err(|e| e.to_string())?;
         codex.validate(name, api_mode == responses::ApiMode::Responses, session_filter.enabled()).map_err(|e| e.to_string())?;
+        let souffle_session_isolation = session_isolation::parse_config(name, obj, api_mode)?;
         let inject_raw = inject_to_raw(&inject)?;
         let models_raw = models_to_raw(&models)?;
         let prepend_raw = messages_to_raw_fragment(&prepend_messages)?;
@@ -418,6 +427,7 @@ impl Preset {
             extra_headers,
             session_filter,
             codex,
+            souffle_session_isolation,
         })
     }
 }
@@ -595,6 +605,7 @@ struct Config {
     /// Per-preset optional identifier filtering/rotation.
     session_filter: session_filter::SessionFilterConfig,
     codex: codex::config::CodexConfig,
+    souffle_session_isolation: bool,
 }
 
 /// Timeout from an env var parsed as f64 seconds. Negative, non-finite, or
@@ -766,6 +777,7 @@ impl Config {
             extra_headers: preset.extra_headers.clone(),
             session_filter: preset.session_filter,
             codex: preset.codex,
+            souffle_session_isolation: preset.souffle_session_isolation,
         }
     }
 }
@@ -3445,6 +3457,10 @@ impl UpstreamPayload {
 
     /// Serialize into the pre-allocated buffer and record the emitted model-value span.
     fn serialize_into(&self, buf: &mut Vec<u8>) -> Result<Option<Range<usize>>, serde_json::Error> {
+        self.serialize_with_spans(buf, |_, _| {})
+    }
+
+    fn serialize_with_spans(&self, buf: &mut Vec<u8>, mut span: impl FnMut(&str, Range<usize>)) -> Result<Option<Range<usize>>, serde_json::Error> {
         // Hand-emit both ordinary and spliced payloads in BTreeMap order. Raw
         // values stay verbatim, and `messages` retains its exact serde_json slot.
         buf.push(b'{');
@@ -3468,6 +3484,7 @@ impl UpstreamPayload {
             buf.push(b':');
             let value_start = buf.len();
             buf.extend_from_slice(v.get().as_bytes());
+            span(k, value_start..buf.len());
             if k == "model" {
                 model_span = Some(value_start..buf.len());
             }
@@ -3612,6 +3629,10 @@ async fn dispatch_upstream(
     active_guard: ActiveRequestGuard,
     mut options: responses::RequestOptions,
 ) -> Response {
+    if let Some(anchor) = options.isolation.take() {
+        // One alias owner, selected before the independent legacy controller.
+        return session_isolation::dispatch(state,preset,payload,is_stream,req_id,t_start,permit,active_guard,options,anchor).await;
+    }
     if preset.config.codex.enabled && options.operation==responses::Operation::Create {
         return codex::runtime::dispatch(state,preset,payload,is_stream,req_id,t_start,permit,active_guard,options).await;
     }
@@ -5684,6 +5705,7 @@ fn questionnaire() -> Preset {
         extra_headers: HeaderOverrides::default(),
         session_filter: session_filter::SessionFilterConfig::default(),
         codex,
+        souffle_session_isolation: false,
     };
     match save_questionnaire_at(&preset, &config_json_path()) {
         Ok((effective, warning)) => {
@@ -5788,6 +5810,7 @@ fn write_preset_to_config_using(preset: &Preset, path: &std::path::Path, publish
         if preset.degen_repeat { updates.insert("degen_repeat".into(), "true".into()); }
         if preset.souffle_stubborn { updates.insert("souffle_stubborn".into(), "true".into()); }
         if preset.codex.enabled { updates.insert("souffle-codex".into(), "true".into()); }
+        if preset.souffle_session_isolation { updates.insert(session_isolation::SWITCH.into(), "true".into()); }
         if let Some(keep) = preset.codex.keep_turns { updates.insert("souffle-codex-keep-turns".into(), keep.to_string()); }
         if preset.codex.rotate_after != 0 { updates.insert("souffle-codex-rotate-after".into(), preset.codex.rotate_after.to_string()); }
     }
@@ -6140,7 +6163,7 @@ async fn main() {
         for (slot_idx, cfg) in slot_configs.iter().enumerate() {
             log(
                 &format!(
-                    "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | retry: {}",
+                    "Slot {} ({}) → Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | souffle_session_isolation: {} | retry: {}",
                     slot_idx + 1,
                     if slot_idx == 0 { "deepseek-souffle" } else { "deepseek-sol" },
                     cfg.preset_name,
@@ -6158,6 +6181,7 @@ async fn main() {
                     cfg.session_filter.startup_label(),
                     cfg.codex.startup_label(),
                     bypass_note(cfg),
+                    cfg.souffle_session_isolation,
                     cfg.retry_label()
                 ),
                 None,
@@ -6189,7 +6213,7 @@ async fn main() {
             None,
         );
     } else {
-        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | retry: {}",
+        log(&format!("Preset: {} | api_mode: {} | model: {} | inject keys: {:?} | prepend_messages: {} | append_messages: {} | souffle_pout: {} | degen_repeat: {} | session_filter: {} | souffle-codex: {}{} | souffle_session_isolation: {} | retry: {}",
             cfg0.preset_name,
             cfg0.api_mode.as_str(),
             if cfg0.models.len() > 1 {
@@ -6205,6 +6229,7 @@ async fn main() {
             cfg0.session_filter.startup_label(),
             cfg0.codex.startup_label(),
             bypass_note(cfg0),
+            cfg0.souffle_session_isolation,
             cfg0.retry_label()), None);
         log(
             &format!(
@@ -7172,6 +7197,7 @@ mod tests {
             extra_headers,
             session_filter: session_filter_config,
             codex: codex::config::CodexConfig::default(),
+            souffle_session_isolation: false,
         });
         let client = UpstreamClient::H2(
             H2Client::new(
@@ -8222,7 +8248,7 @@ mod tests {
             "extra_headers": {
                 "User-Agent": "codex_cli_rs/0.87.0",
                 "originator": "codex_cli_rs",
-                "x-route-hint": "sol"
+                "x-route-hint": "authored-private-route-value"
             }
         });
         let parsed = Preset::from_value("valid", &valid).unwrap();
@@ -8230,7 +8256,7 @@ mod tests {
         let debug = format!("{parsed:?}");
         assert!(debug.contains("extra_headers"));
         assert!(!debug.contains("codex_cli_rs/0.87.0"));
-        assert!(!debug.contains("sol"));
+        assert!(!debug.contains("authored-private-route-value"));
 
         let invalid = [
             json!(null),

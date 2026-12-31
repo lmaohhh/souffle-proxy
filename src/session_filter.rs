@@ -275,7 +275,7 @@ fn filter_raw(raw: &RawValue, depth: usize) -> Result<Option<Box<RawValue>>, Str
 
 // Decode names like URLSearchParams (including '+' and forgiving malformed '%')
 // without reserializing any unrelated query spelling, ordering or duplicates.
-fn decode_query(raw: &str) -> String {
+pub(crate) fn decode_query(raw: &str) -> String {
     fn hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),

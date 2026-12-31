@@ -56,7 +56,7 @@ fn local_error(state: &AppState, status: StatusCode, message: &str) -> Response 
     crate::make_error_response(status, message)
 }
 
-fn effective_headers(
+pub(crate) fn effective_headers(
     preset: &PresetRuntime,
     options: &responses::RequestOptions,
     auth: HeaderValue,
@@ -223,6 +223,17 @@ async fn plan(
         plan_in_worker(&original, headers, &target, memo, &HISTORY, cancelled)
     })
     .await
+}
+
+// The isolation controller owns aliases/retries. Preserve the independent,
+// explicitly enabled history transform once, without constructing AliasState.
+pub(crate) async fn fold_for_isolation(mut body: RawMap, headers: HeaderMap, target: String) -> Result<RawMap, String> {
+    in_worker(CPU.clone(), move |cancelled| {
+        let scope = history::scope(&body, &headers, &target)?;
+        HISTORY.lock().map_err(|_| "Codex history state unavailable")?
+            .transform_guarded(&mut body, &scope, super::now_ms(), cancelled)?;
+        Ok(body)
+    }).await
 }
 
 #[allow(clippy::too_many_arguments)]
