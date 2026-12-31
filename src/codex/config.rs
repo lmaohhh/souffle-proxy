@@ -49,7 +49,7 @@ impl CodexConfig {
                 return Err(invalid(
                     preset,
                     key,
-                    "is not a recognized control (use exact hyphenated spelling)",
+                    "is not a recognized control (use the exact documented spelling)",
                 ));
             }
         }
